@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["pytest>=9", "trailmark>=0.5,<0.6"]
+# dependencies = ["pytest>=9", "trailmark>=0.10,<0.11"]
 # ///
 """Tests for the Trailmark source-slice packet builder."""
 
@@ -535,6 +535,19 @@ def test_invalid_version_is_a_stable_slice_error(
     with pytest.raises(SlicePacketError) as caught:
         load_trailmark_graph(source_root, "auto")
     assert caught.value.code == "unsupported_trailmark"
+
+
+@pytest.mark.parametrize("installed", ["0.5.0", "0.9.0", "0.11.0", "1.10.0"])
+def test_other_trailmark_release_lines_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    source_root: Path,
+    installed: str,
+) -> None:
+    monkeypatch.setattr(build_slice_packet, "version", lambda _package: installed)
+    with pytest.raises(SlicePacketError) as caught:
+        load_trailmark_graph(source_root, "auto")
+    assert caught.value.code == "unsupported_trailmark"
+    assert caught.value.message == f"Trailmark 0.10.x is required; found {installed}"
 
 
 def test_cli_slice_error_is_json_on_stderr(
