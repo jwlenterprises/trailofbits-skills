@@ -6,7 +6,8 @@ These skills support Trailmark 0.2.x through the 0.5.0 release line. Prefer
 `--language auto`, `trailmark.parse.detect_languages()` (0.3+), and
 `QueryEngine.preanalysis()` for the core workflow. Before using features added
 in v0.4.0 or v0.5.0, check the installed Trailmark version or probe for the
-method/CLI command first.
+method/CLI command first. The `slicing-code-context` skill's script is the
+exception: it takes the 0.10.x release line alone, and refuses any other.
 
 ## Compatibility
 

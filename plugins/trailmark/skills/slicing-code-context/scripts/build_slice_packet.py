@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["trailmark>=0.5,<0.6"]
+# dependencies = ["trailmark>=0.10,<0.11"]
 # ///
 """Build a bounded, graph-informed source packet with Trailmark."""
 
@@ -869,7 +869,7 @@ def load_trailmark_graph(
     *,
     run_preanalysis: bool = False,
 ) -> tuple[GraphView, list[str]]:
-    """Build a live Trailmark 0.5.x graph, importing the dependency lazily."""
+    """Build a live Trailmark 0.10.x graph, importing the dependency lazily."""
     try:
         installed = version("trailmark")
     except PackageNotFoundError as exc:
@@ -884,10 +884,10 @@ def load_trailmark_graph(
             "unsupported_trailmark",
             f"Cannot parse installed Trailmark version {installed!r}",
         ) from exc
-    if major_minor != (0, 5):
+    if major_minor != (0, 10):
         raise SlicePacketError(
             "unsupported_trailmark",
-            f"Trailmark 0.5.x is required; found {installed}",
+            f"Trailmark 0.10.x is required; found {installed}",
         )
 
     try:
