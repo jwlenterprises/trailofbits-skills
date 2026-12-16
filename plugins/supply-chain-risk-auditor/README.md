@@ -50,9 +50,17 @@ dependencies carry the full criteria set; the transitive tree is checked for adv
 only, and only where a lockfile (`package-lock.json`/`npm-shrinkwrap.json`, `uv.lock`,
 or a go 1.17+ `go.mod`) resolves it. `yarn.lock`, `pnpm-lock.yaml`, and `poetry.lock`
 are not read; the report notes their presence and versions fall back to manifest pins
-or the latest release. Dependencies that resolve from outside their public registry
-(workspace, git, vendored) are reported as unassessable rather than looked up by name.
-The report states what was not examined rather than leaving it to be inferred.
+or the latest release. The report states what was not examined rather than leaving it to
+be inferred.
+
+Dependencies that resolve from outside their public registry (workspace, git, vendored,
+another registry) are reported as unassessable rather than looked up by name. The
+manifest, `package-lock.json`/`npm-shrinkwrap.json`, `uv.lock`, and `.npmrc` say which
+those are, read from the project's folder up to the root of its git repository. Nothing
+else does, so a private package is still looked up by name when only a `yarn.lock`, a
+`pnpm-lock.yaml`, or a requirements file's index option marks it, when it is a Go module,
+and when npm's own registry hosts it. A project that installs everything through a mirror
+of its own has nothing looked up, so the collector refuses to report on it.
 
 The audit is designed to be useful given nothing more than a list of dependencies: it
 reads manifests and lockfiles, and never installs, builds, or executes the project or

@@ -144,6 +144,150 @@ def test_npm_lockfile_git_and_hashless_entries_are_unverifiable(tmp_path: Path):
     assert all("not the npm registry" in e["reason"] for e in unverifiable)
 
 
+GITHUB_PACKAGES = "https://npm.pkg.github.com"
+
+
+def npm_project(folder: Path, dependencies: dict[str, str], packages: dict | None = None) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "package.json").write_text(json.dumps({"dependencies": dependencies}))
+    if packages is not None:
+        (folder / "package-lock.json").write_text(json.dumps({"packages": packages}))
+    return folder
+
+
+def npm_reasons(project: Path) -> dict[str, str | None]:
+    return {d.name: d.non_registry_reason for d in parse_npm(project)[0]}
+
+
+def test_npm_direct_dep_locked_to_another_registry_is_not_npms(tmp_path: Path):
+    """The manifest gives a plain range, so only the lockfile says whose package it is."""
+    project = npm_project(
+        tmp_path,
+        {"@acme/billing": "^3.0.0", "sibling": "^1.0.0", "kept": "^1.0.0", "via-yarn": "^1.0.0"},
+        {
+            "node_modules/@acme/billing": {
+                "version": "3.1.0",
+                "resolved": f"{GITHUB_PACKAGES}/download/@acme/billing/3.1.0/0f0f",
+                "integrity": "sha512-x",
+            },
+            "node_modules/sibling": {"resolved": "packages/sibling", "link": True},
+            "node_modules/kept": registry_entry("kept", "1.2.0"),
+            # What npm keeps when it converts a yarn.lock: npm's registry by Yarn's name.
+            "node_modules/via-yarn": {
+                "version": "1.0.1",
+                "resolved": "https://registry.yarnpkg.com/via-yarn/-/via-yarn-1.0.1.tgz#ab",
+            },
+        },
+    )
+    deps, notes = parse_npm(project)
+    by_name = {d.name: d for d in deps}
+    assert by_name["@acme/billing"].non_registry_reason == (
+        f"resolves from {GITHUB_PACKAGES}, not the npm registry"
+    )
+    assert by_name["@acme/billing"].version == "3.1.0"
+    assert "packages/sibling" in by_name["sibling"].non_registry_reason
+    assert by_name["kept"].non_registry_reason is None
+    assert by_name["via-yarn"].non_registry_reason is None
+    assert any("`@acme/billing` resolves from" in note for note in notes)
+
+
+def test_npm_source_is_named_without_its_credentials(tmp_path: Path):
+    resolved = "https://robot:s3cret@npm.acme.internal/billing/-/billing-1.0.0.tgz?token=s3cret"
+    project = npm_project(
+        tmp_path,
+        {"billing": "^1.0.0"},
+        {"node_modules/billing": {"version": "1.0.0", "resolved": resolved}},
+    )
+    reason = npm_reasons(project)["billing"]
+    assert reason == "resolves from https://npm.acme.internal, not the npm registry"
+
+
+def test_npm_v1_lockfile_names_the_registry_too(tmp_path: Path):
+    project = npm_project(tmp_path, {"billing": "^1.0.0", "kept": "^1.0.0"})
+    (project / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 1,
+                "dependencies": {
+                    "billing": {
+                        "version": "1.0.0",
+                        "resolved": "https://npm.acme.internal/billing/-/billing-1.0.0.tgz",
+                    },
+                    "kept": {"version": "1.0.0", "resolved": f"{REG}/kept/-/kept-1.0.0.tgz"},
+                },
+            }
+        )
+    )
+    reasons = npm_reasons(project)
+    assert "npm.acme.internal" in reasons["billing"] and reasons["kept"] is None
+
+
+def test_npmrc_names_the_registry_of_a_scope(tmp_path: Path):
+    """Without a lockfile entry to go by, `.npmrc` is what says a scope is private."""
+    project = npm_project(
+        tmp_path, {"@acme/billing": "^3.0.0", "@types/node": "^24", "my-alias": "npm:@acme/ui@^2"}
+    )
+    (project / ".npmrc").write_text(
+        f"; our own packages\n@acme:registry = {GITHUB_PACKAGES}/\n"
+        "@types:registry=https://registry.npmjs.org\n"
+        "//npm.pkg.github.com/:_authToken=s3cret\n"
+    )
+    deps, notes = parse_npm(project)
+    reasons = {d.name: d.non_registry_reason for d in deps}
+    assert GITHUB_PACKAGES in reasons["@acme/billing"] and GITHUB_PACKAGES in reasons["@acme/ui"]
+    assert reasons["@types/node"] is None
+    assert "s3cret" not in json.dumps([reasons, notes])
+
+
+def test_npmrc_default_registry_covers_every_other_package(tmp_path: Path):
+    project = npm_project(
+        tmp_path,
+        {"billing": "^1.0.0", "@types/node": "^24", "kept": "^1.0.0"},
+        {"node_modules/kept": registry_entry("kept", "1.2.0")},
+    )
+    (project / ".npmrc").write_text(
+        "registry=https://npm.acme.internal/\n@types:registry=https://registry.npmjs.org/\n"
+    )
+    reasons = npm_reasons(project)
+    assert "npm.acme.internal" in reasons["billing"]
+    assert reasons["@types/node"] is None
+    # What the lockfile says was installed outranks what `.npmrc` would do next time.
+    assert reasons["kept"] is None
+
+
+def test_workspace_member_reads_its_repositorys_lockfile_and_npmrc(tmp_path: Path):
+    """A member's manifest asks for its siblings by name and range, as for any package."""
+    root = npm_project(
+        tmp_path / "repo",
+        {},
+        {
+            "node_modules/@acme/ui": {"resolved": "packages/ui", "link": True},
+            "node_modules/theme": registry_entry("theme", "1.0.0"),
+            "packages/web/node_modules/theme": {
+                "version": "2.0.0",
+                "resolved": "https://npm.acme.internal/theme/-/theme-2.0.0.tgz",
+            },
+        },
+    )
+    (root / ".git").mkdir()
+    (root / ".npmrc").write_text(f"@partner:registry={GITHUB_PACKAGES}\n")
+    wanted = {"@acme/ui": "*", "theme": "*", "@partner/sdk": "^1", "kept": "^1"}
+    reasons = npm_reasons(npm_project(root / "packages/web", wanted))
+    assert "packages/ui" in reasons["@acme/ui"]
+    # The member's own copy, not the one hoisted to the root.
+    assert "npm.acme.internal" in reasons["theme"]
+    assert GITHUB_PACKAGES in reasons["@partner/sdk"]
+    assert reasons["kept"] is None
+
+
+def test_folders_above_the_repository_are_not_read(tmp_path: Path):
+    (tmp_path / ".npmrc").write_text("registry=https://npm.acme.internal/\n")
+    inside = npm_project(tmp_path / "repo/app", {"kept": "^1"})
+    assert npm_reasons(inside)["kept"] is None  # in no repository: the project's folder alone
+    (tmp_path / "repo/.git").mkdir()
+    assert npm_reasons(inside)["kept"] is None
+
+
 def test_v1_lockfile_yields_a_note_not_a_silent_zero(tmp_path: Path):
     (tmp_path / "package-lock.json").write_text(
         json.dumps({"dependencies": {"a": {"version": "1.0.0"}}})
@@ -255,6 +399,64 @@ def test_uv_lock_non_registry_sources_are_unverifiable(tmp_path: Path):
     assert by_name["internal-lib"].non_registry_reason
     assert "git source" in by_name["internal-lib"].non_registry_reason
     assert by_name["real"].non_registry_reason is None
+
+
+def uv_package(name: str, source: str) -> str:
+    return f'[[package]]\nname = "{name}"\nversion = "1.0.0"\nsource = {{ {source} }}\n\n'
+
+
+def uv_project(folder: Path, name: str, dependencies: list[str]) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "pyproject.toml").write_text(
+        f'[project]\nname = "{name}"\nversion = "0"\ndependencies = {json.dumps(dependencies)}\n'
+    )
+    return folder
+
+
+UV_LOCK = (
+    uv_package("demo", 'editable = "."')
+    + uv_package("acme-shared", 'editable = "packages/shared"')
+    + uv_package("acme-billing", 'registry = "https://robot:s3cret@pypi.acme.internal/simple"')
+    + uv_package("acme-wheels", 'registry = "../wheels"')
+    + uv_package("real", 'registry = "https://pypi.org/simple"')
+    + uv_package("torch", 'registry = "https://download.pytorch.org/whl/cpu"')
+)
+
+
+def test_uv_lock_entry_from_another_registry_is_unverifiable(tmp_path: Path):
+    (tmp_path / "uv.lock").write_text(UV_LOCK)
+    packages, unverifiable, _, _ = _uv_all_locked(tmp_path)
+    # PyTorch's index serves its own builds of the releases it puts on PyPI.
+    assert [name for _, name, _, _ in packages] == ["real", "torch"]
+    reasons = {e["name"]: e["reason"] for e in unverifiable}
+    assert sorted(reasons) == ["acme-billing", "acme-wheels"]
+    assert "https://pypi.acme.internal, not PyPI" in reasons["acme-billing"]
+    assert "s3cret" not in json.dumps(unverifiable)
+
+
+def test_uv_direct_dep_from_another_registry_is_not_pypis(tmp_path: Path):
+    names = ["acme-billing", "acme-shared", "acme-wheels", "demo", "real", "torch"]
+    project = uv_project(tmp_path, "demo", [*names[:3], "demo[extra]", *names[4:]])
+    (project / "uv.lock").write_text(UV_LOCK)
+    deps, notes = parse_pypi(project)
+    reasons = {d.name: d.non_registry_reason for d in deps}
+    assert sorted(reasons) == names
+    assert reasons["acme-billing"] == "resolves from https://pypi.acme.internal, not PyPI"
+    assert "../wheels" in reasons["acme-wheels"]
+    # A workspace's other member, and the project itself, which its own extras may name.
+    assert "a local folder" in reasons["acme-shared"] and "a local folder" in reasons["demo"]
+    assert reasons["real"] is None and reasons["torch"] is None
+    assert "s3cret" not in json.dumps([reasons, notes])
+
+
+def test_uv_workspace_member_reads_its_repositorys_lockfile(tmp_path: Path):
+    root = uv_project(tmp_path, "demo", [])
+    (root / "uv.lock").write_text(UV_LOCK)
+    (root / ".git").write_text("gitdir: elsewhere\n")  # a worktree's, which is a file
+    member = uv_project(root / "packages/api", "acme-api", ["acme-shared", "acme-billing", "real"])
+    deps, _ = parse_pypi(member)
+    reasons = {d.name: d.non_registry_reason for d in deps}
+    assert reasons["acme-shared"] and reasons["acme-billing"] and reasons["real"] is None
 
 
 # ----------------------------------------------------------------------- Go parsing
@@ -668,6 +870,37 @@ def test_non_registry_direct_dep_is_never_queried(tmp_path: Path, monkeypatch: p
         # carried alongside it
         assert "resolves from outside its public registry" in signal["detail"]
         assert "not the npm registry" in signal["value"]
+
+
+def test_no_request_names_a_package_from_another_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Looking a private package up tells a public service that it exists, and the name of one
+    that nobody has published is what a dependency-confusion attack registers."""
+    monkeypatch.setattr(sources, "gh_token", lambda: None)
+    asked: list[str] = []
+
+    def refuse(_: sources.Http, method: str, url: str, headers: dict, payload: object) -> None:
+        asked.append(f"{method} {url} {json.dumps(payload)}")
+        raise sources.Unavailable("recorded, not sent")
+
+    monkeypatch.setattr(sources.Http, "_open", refuse)
+    private = {"version": "3.1.0", "resolved": f"{GITHUB_PACKAGES}/x", "integrity": "sha512-x"}
+    project = npm_project(
+        tmp_path / "proj",
+        {"@acme/billing": "^3.0.0", "tiny-dep": "^1.2.3"},
+        {
+            "node_modules/@acme/billing": private,
+            "node_modules/@acme/deep": private,
+            "node_modules/tiny-dep": registry_entry("tiny-dep", "1.2.3"),
+        },
+    )
+    uv_project(project, "acme-app", ["acme-shared", "acme-billing", "real", "acme-app[extra]"])
+    (project / "uv.lock").write_text(UV_LOCK + uv_package("acme-app", 'editable = "."'))
+    with pytest.raises(ReconciliationError, match="measured nothing"):
+        collect(project, tmp_path / "cache", offline=False)
+    assert any("tiny-dep" in line for line in asked) and any("real" in line for line in asked)
+    assert [line for line in asked if "acme" in line] == []
 
 
 # ---------------------------------------------------------------- text encoding
