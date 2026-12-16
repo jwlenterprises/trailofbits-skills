@@ -36,7 +36,8 @@ The scripts enforce two rules worth knowing before you read their output:
    the report says so when they are present, and versions fall back to pins or the
    latest release. A package that the manifest, a lockfile it reads, or `.npmrc` takes
    from another registry is reported as unassessable and never looked up; a private
-   package that none of them marks is looked up by name.
+   package that none of them marks is looked up by name, and an index that a manifest
+   names for every package marks none of them.
 2. Check `gh auth status`. Unauthenticated GitHub allows 60 requests/hour against 5,000,
    and the collector makes several per dependency; expect repository criteria to come
    back unassessable without it. Say so rather than fixing it silently.

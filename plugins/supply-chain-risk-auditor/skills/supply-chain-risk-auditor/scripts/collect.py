@@ -534,6 +534,60 @@ def _uv_non_registry_sources(project: Path) -> dict[str, str]:
     return {}
 
 
+def _tool_tables(project: Path) -> list[tuple[dict, dict]]:
+    """uv's and Poetry's tables in pyproject.toml, the project's own first, then those above it."""
+    tables = []
+    for folder in _repository_folders(project):
+        if (folder / "pyproject.toml").exists():
+            tool = _read_toml(folder / "pyproject.toml").get("tool") or {}
+            tables.append((tool.get("uv") or {}, tool.get("poetry") or {}))
+    return tables
+
+
+def _manifest_elsewhere(source: object, indexes: dict[str, str]) -> str | None:
+    """Where a manifest's own table takes a package from when that is not PyPI, else None."""
+    for entry in source if isinstance(source, list) else [source]:
+        if not isinstance(entry, dict):
+            continue
+        for kind in ("git", "url", "path", "file", "workspace"):
+            if entry.get(kind):
+                return f"a {kind} source"
+        index = str(entry.get("index") or entry.get("source") or "")
+        url = indexes.get(index.lower(), "")
+        if index and _host(url) not in PYPI_HOSTS:
+            return _origin(url) if url else f"the index {index!r}"
+    return None
+
+
+def _manifest_sources(project: Path) -> dict[str, str]:
+    """Canonical name -> source for what pyproject.toml itself takes from outside PyPI.
+
+    Not every project commits a uv.lock, and without one these tables alone say that a
+    plain `acme-billing>=1` is private. `tool.uv.sources` of a workspace's root hold for its
+    members, whose own come first. Poetry's say more about the packages that
+    `project.dependencies` names.
+    """
+    tables = _tool_tables(project)
+    indexes = {"pypi": "https://pypi.org/simple"}
+    marked: dict[str, object] = {}
+    for depth, (uv, poetry) in enumerate(tables):
+        for index in [*(uv.get("index") or []), *(poetry.get("source") or [])]:
+            if index.get("name") and index.get("url"):
+                indexes.setdefault(str(index["name"]).lower(), str(index["url"]))
+        sources = [uv.get("sources") or {}]
+        if depth == 0:
+            groups = (poetry.get("group") or {}).values()
+            sources += [t.get("dependencies") or {} for t in (poetry, *groups)]
+        for table in sources:
+            for name, source in table.items():
+                marked.setdefault(normalize_pypi_name(name), source)
+    return {
+        name: where
+        for name, source in marked.items()
+        if (where := _manifest_elsewhere(source, indexes))
+    }
+
+
 def _uv_all_locked(
     project: Path,
 ) -> tuple[list[LockedPackage], list[Unverifiable], str | None, str | None]:
@@ -582,7 +636,7 @@ def parse_pypi(project: Path) -> tuple[list[Dependency], list[str]]:
     if not specs:
         return [], notes
     locked = _uv_lock_versions(project)
-    non_registry = _uv_non_registry_sources(project)
+    non_registry = _manifest_sources(project) | _uv_non_registry_sources(project)
     deps = []
     for canonical, (raw, is_dev) in specs.items():
         version, source = _pypi_version(raw, locked, canonical)

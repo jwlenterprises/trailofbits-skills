@@ -872,6 +872,96 @@ def test_non_registry_direct_dep_is_never_queried(tmp_path: Path, monkeypatch: p
         assert "not the npm registry" in signal["value"]
 
 
+ACME_INDEX = "https://robot:s3cret@pypi.acme.internal/simple"
+UV_SOURCES = f"""
+[[tool.uv.index]]
+name = "acme"
+url = "{ACME_INDEX}"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+Acme_Billing = {{ index = "acme" }}
+acme-shared = {{ workspace = true }}
+acme-fork = {{ git = "https://github.com/acme/fork", rev = "main" }}
+acme-some = [{{ index = "pytorch-cpu", extra = "cpu" }}, {{ path = "../some", extra = "gpu" }}]
+acme-unnamed = {{ index = "in-a-persons-own-settings" }}
+torch = [{{ index = "pytorch-cpu", marker = "sys_platform != 'linux'" }}]
+"""
+
+
+def test_uv_sources_mark_a_package_that_no_lockfile_does(tmp_path: Path):
+    """A library often commits no uv.lock, and its manifest then says alone whose a package is."""
+    names = [
+        "acme-billing",
+        "acme-fork",
+        "acme-shared",
+        "acme-some",
+        "acme-unnamed",
+        "real",
+        "torch",
+    ]
+    project = uv_project(tmp_path, "demo", [f"{name}>=1" for name in names])
+    with (project / "pyproject.toml").open("a") as manifest:
+        manifest.write(UV_SOURCES)
+    deps, notes = parse_pypi(project)
+    reasons = {d.name: d.non_registry_reason for d in deps}
+    assert sorted(reasons) == names
+    assert reasons["acme-billing"] == "resolves from https://pypi.acme.internal, not PyPI"
+    assert "git" in reasons["acme-fork"] and "workspace" in reasons["acme-shared"]
+    assert "path" in reasons["acme-some"] and "in-a-persons-own-settings" in reasons["acme-unnamed"]
+    assert reasons["real"] is None and reasons["torch"] is None
+    assert "s3cret" not in json.dumps([reasons, notes])
+
+
+def test_uv_workspace_roots_sources_hold_for_its_members(tmp_path: Path):
+    root = uv_project(tmp_path, "demo", [])
+    (root / ".git").mkdir()
+    with (root / "pyproject.toml").open("a") as manifest:
+        manifest.write(UV_SOURCES)
+    member = uv_project(root / "packages/api", "acme-api", ["acme-billing", "acme-fork", "real"])
+    with (member / "pyproject.toml").open("a") as manifest:
+        manifest.write('[tool.uv.sources]\nreal = { index = "acme" }\n')
+    reasons = {d.name: d.non_registry_reason for d in parse_pypi(member)[0]}
+    assert all("not PyPI" in reasons[name] for name in ("acme-billing", "acme-fork", "real"))
+
+
+def test_poetrys_tables_mark_a_package_that_the_project_table_names(tmp_path: Path):
+    """Poetry 2 reads `project.dependencies`, and its own tables only say more about them."""
+    project = uv_project(tmp_path, "demo", ["acme-billing>=1", "acme-fork", "real>=1", "kept>=1"])
+    with (project / "pyproject.toml").open("a") as manifest:
+        manifest.write(
+            f"""
+[[tool.poetry.source]]
+name = "Acme"
+url = "{ACME_INDEX}"
+priority = "explicit"
+
+[[tool.poetry.source]]
+name = "PyPI"
+priority = "primary"
+
+[tool.poetry.dependencies]
+python = "^3.11"
+acme-billing = {{ source = "acme" }}
+real = {{ source = "PyPI" }}
+
+[tool.poetry.group.dev.dependencies]
+acme-fork = {{ git = "https://github.com/acme/fork" }}
+"""
+        )
+    deps, notes = parse_pypi(project)
+    reasons = {d.name: d.non_registry_reason for d in deps}
+    assert reasons["acme-billing"] == "resolves from https://pypi.acme.internal, not PyPI"
+    assert "git" in reasons["acme-fork"]
+    assert reasons["real"] is None and reasons["kept"] is None
+    assert "s3cret" not in json.dumps([reasons, notes])
+
+
 def test_no_request_names_a_package_from_another_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -895,7 +985,9 @@ def test_no_request_names_a_package_from_another_registry(
             "node_modules/tiny-dep": registry_entry("tiny-dep", "1.2.3"),
         },
     )
-    uv_project(project, "acme-app", ["acme-shared", "acme-billing", "real", "acme-app[extra]"])
+    wanted = ["acme-shared", "acme-billing", "acme-unlocked", "real", "acme-app[extra]"]
+    with (uv_project(project, "acme-app", wanted) / "pyproject.toml").open("a") as manifest:
+        manifest.write('[tool.uv.sources]\nacme-unlocked = { path = "../unlocked" }\n')
     (project / "uv.lock").write_text(UV_LOCK + uv_package("acme-app", 'editable = "."'))
     with pytest.raises(ReconciliationError, match="measured nothing"):
         collect(project, tmp_path / "cache", offline=False)

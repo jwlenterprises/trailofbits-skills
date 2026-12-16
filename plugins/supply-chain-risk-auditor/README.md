@@ -57,9 +57,10 @@ Dependencies that resolve from outside their public registry (workspace, git, ve
 another registry) are reported as unassessable rather than looked up by name. The
 manifest, `package-lock.json`/`npm-shrinkwrap.json`, `uv.lock`, and `.npmrc` say which
 those are, read from the project's folder up to the root of its git repository. Nothing
-else does, so a private package is still looked up by name when only a `yarn.lock`, a
-`pnpm-lock.yaml`, or a requirements file's index option marks it, when it is a Go module,
-and when npm's own registry hosts it. A project that installs everything through a mirror
+else does, so a private package is still looked up by name when only a `yarn.lock` or a
+`pnpm-lock.yaml` marks it, when an index that `pyproject.toml` or a requirements file
+names for every package is all that does, when it is a Go module, and when npm's own
+registry hosts it. A project that installs everything through a mirror
 of its own has nothing looked up, so the collector refuses to report on it.
 
 The audit is designed to be useful given nothing more than a list of dependencies: it
