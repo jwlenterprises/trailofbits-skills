@@ -34,7 +34,10 @@ The scripts enforce two rules worth knowing before you read their output:
    and the transitive sweep: `package-lock.json`/`npm-shrinkwrap.json`, `uv.lock`, and
    a go 1.17+ `go.mod`. `yarn.lock`, `pnpm-lock.yaml`, and `poetry.lock` are not read —
    the report says so when they are present, and versions fall back to pins or the
-   latest release.
+   latest release. A package that the manifest, a lockfile it reads, or `.npmrc` takes
+   from another registry is reported as unassessable and never looked up; a private
+   package that none of them marks is looked up by name, and an index that a manifest
+   names for every package marks none of them.
 2. Check `gh auth status`. Unauthenticated GitHub allows 60 requests/hour against 5,000,
    and the collector makes several per dependency; expect repository criteria to come
    back unassessable without it. Say so rather than fixing it silently.

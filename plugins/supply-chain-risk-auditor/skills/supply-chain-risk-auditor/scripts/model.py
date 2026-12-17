@@ -147,10 +147,11 @@ class Dependency:
     # vulnerability database only means "no advisories" if the package is real.
     exists: bool | None = None
     # Set when the dependency resolves from somewhere other than its public registry
-    # (file:, workspace:, git, a vendored directory). Registry-keyed data must never be
-    # queried for such a dependency: a same-named public package's advisories,
-    # publishers, and deprecation would be attributed to code the project never
-    # installs. Every criterion becomes unassessable with this reason.
+    # (file:, workspace:, git, a vendored directory, another registry). Registry-keyed
+    # data must never be queried for such a dependency: a same-named public package's
+    # advisories, publishers, and deprecation would be attributed to code the project never
+    # installs, and a private package's name would be told to a public service. Every
+    # criterion becomes unassessable with this reason.
     non_registry_reason: str | None = None
     signals: dict[str, Signal] = field(default_factory=dict)
 
@@ -262,7 +263,8 @@ def validate_artifact(artifact: dict) -> None:
     if not tier_a_was_assessed(artifact):
         raise ReconciliationError(
             "no Tier A criterion was assessable for any dependency, so this run measured "
-            "nothing; every source was unavailable"
+            "nothing; every source was unavailable, or every dependency resolves from "
+            "outside its public registry and was not looked up"
         )
     _validate_transitive(artifact)
 

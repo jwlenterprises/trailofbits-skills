@@ -27,8 +27,11 @@ import re
 import sys
 import tempfile
 import tomllib
+from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import sources
 from model import (
@@ -62,6 +65,44 @@ NON_REGISTRY_REASON = (
     "does not apply to it (the source is named in Method and caveats)"
 )
 
+# The hosts whose package names are public. npm keeps Yarn's name for its registry when it
+# converts a yarn.lock, and PyTorch's index serves its own builds of the releases on PyPI.
+NPM_HOSTS = frozenset({"registry.npmjs.org", "registry.yarnpkg.com"})
+PYPI_HOSTS = frozenset({"pypi.org", "download.pytorch.org"})
+
+
+# ------------------------------------------------------ packages from elsewhere
+
+
+def _host(url: str) -> str | None:
+    """The host in a URL, or None for a path or anything else that names none."""
+    try:
+        return urlsplit(url).hostname
+    except ValueError:
+        return None
+
+
+def _origin(url: str) -> str:
+    """A source without its path or its credentials, which a lockfile's URL may carry."""
+    host = _host(url)
+    return f"{urlsplit(url).scheme}://{host}" if host else url
+
+
+def _repository_folders(project: Path) -> list[Path]:
+    """The project's folder and those above it, up to the root of its git repository.
+
+    A workspace keeps one lockfile and one `.npmrc` at its root, and a member's manifest
+    asks for a private sibling exactly as it asks for a public package. The member's folder
+    alone therefore does not say which names are private. In no repository, nothing above
+    the project's folder is read.
+    """
+    project = project.resolve()
+    folders = [project, *project.parents]
+    for depth, folder in enumerate(folders, start=1):
+        if (folder / ".git").exists():
+            return folders[:depth]
+    return [project]
+
 
 # ------------------------------------------------------------------ npm manifests
 
@@ -83,6 +124,53 @@ def _npm_locked_versions(project: Path) -> dict[str, str]:
         if out:
             return out
     return {}
+
+
+def _npm_lock_entries(project: Path) -> dict[str, dict]:
+    """Declared name -> its entry in the nearest npm lockfile, the project's own copy first.
+
+    A workspace's lockfile files a member's own copy of a package under the member's path,
+    and one that members share under the root's `node_modules`.
+    """
+    for folder in _repository_folders(project):
+        for name in ("package-lock.json", "npm-shrinkwrap.json"):
+            if not (folder / name).exists():
+                continue
+            data = _read_json(folder / name)
+            out = dict(data.get("dependencies") or {})  # the only table npm 6 writes
+            member = project.resolve().relative_to(folder).as_posix()
+            for prefix in ("node_modules/", f"{member}/node_modules/"):
+                for key, entry in (data.get("packages") or {}).items():
+                    if key.startswith(prefix):
+                        out[key.removeprefix(prefix)] = entry
+            return out
+    return {}
+
+
+_NPMRC_REGISTRY = re.compile(r"^\s*(?:(@[^:\s]+):)?registry\s*=\s*[\"']?([^\s\"']+)", re.MULTILINE)
+
+
+def _npmrc_registries(project: Path) -> dict[str, str]:
+    """Scope -> registry from the project's `.npmrc`, with "" for all other packages."""
+    out: dict[str, str] = {}
+    for folder in _repository_folders(project):
+        if (folder / ".npmrc").exists():
+            out = {**dict(_NPMRC_REGISTRY.findall(_read_text(folder / ".npmrc"))), **out}
+    return out
+
+
+def _npm_elsewhere(
+    entries: dict[str, dict], registries: dict[str, str], declared: str, name: str
+) -> str | None:
+    """Where a package comes from when that is not npm's registry, else None.
+
+    The lockfile says what was installed, so `.npmrc` speaks only for a package that the
+    lockfile lacks or gives no source for. A workspace link's source is its folder.
+    """
+    scope = name.split("/", 1)[0] if name.startswith("@") else ""
+    url = (entries.get(declared) or {}).get("resolved")
+    url = str(url or registries.get(scope) or registries.get("") or "")
+    return _origin(url) if url and _host(url) not in NPM_HOSTS else None
 
 
 # One lockfile-resolved package: (ecosystem, name, version, dev-only or None).
@@ -191,6 +279,7 @@ def parse_npm(project: Path) -> tuple[list[Dependency], list[str]]:
         return [], []
     data = _read_json(manifest)
     locked = _npm_locked_versions(project)
+    elsewhere = partial(_npm_elsewhere, _npm_lock_entries(project), _npmrc_registries(project))
     deps: list[Dependency] = []
     notes: list[str] = []
     fields = (("dependencies", False), ("devDependencies", True), ("optionalDependencies", False))
@@ -199,7 +288,7 @@ def parse_npm(project: Path) -> tuple[list[Dependency], list[str]]:
         if not isinstance(table, dict):
             raise SystemExit(f"error: {manifest}: '{field_name}' is not a table of name -> spec")
         for name, spec in table.items():
-            dep, note = _npm_dependency(name, str(spec), is_dev, locked)
+            dep, note = _npm_dependency(name, str(spec), is_dev, locked, elsewhere)
             if dep:
                 deps.append(dep)
             if note:
@@ -215,7 +304,11 @@ def parse_npm(project: Path) -> tuple[list[Dependency], list[str]]:
 
 
 def _npm_dependency(
-    name: str, spec: str, is_dev: bool, locked: dict[str, str]
+    name: str,
+    spec: str,
+    is_dev: bool,
+    locked: dict[str, str],
+    elsewhere: Callable[[str, str], str | None],
 ) -> tuple[Dependency | None, str | None]:
     kind = _npm_spec_kind(spec)
     declared = name
@@ -242,8 +335,18 @@ def _npm_dependency(
         version, source = _exact_npm_pin(spec), "manifest-pin"
     if not version:
         source = "unresolved"
+    origin = elsewhere(declared, name)
+    reason = f"resolves from {origin}, not the npm registry" if origin else None
+    if reason:
+        aside = f"`{name}` {reason}, so no registry or advisory data applies to it."
+        note = f"{note} {aside}" if note else aside
     return Dependency(
-        ecosystem="npm", name=name, version=version, version_source=source, dev=is_dev
+        ecosystem="npm",
+        name=name,
+        version=version,
+        version_source=source,
+        dev=is_dev,
+        non_registry_reason=reason,
     ), note
 
 
@@ -401,25 +504,88 @@ def _uv_lock_versions(project: Path) -> dict[str, str]:
     }
 
 
+def _uv_elsewhere(source: dict) -> str | None:
+    """Where uv.lock takes a package from when that is not PyPI, else None."""
+    registry = str(source.get("registry") or "")
+    if registry:
+        return None if _host(registry) in PYPI_HOSTS else _origin(registry)
+    if source.get("editable") or source.get("virtual"):
+        return "a local folder"
+    return f"a {next(iter(source), 'unknown')} source"
+
+
 def _uv_non_registry_sources(project: Path) -> dict[str, str]:
-    """Canonical name -> source kind for uv.lock entries that do not resolve from PyPI.
+    """Canonical name -> source for uv.lock entries that do not resolve from PyPI.
 
     A direct dependency in this map must not be looked up on PyPI by name: the lock
-    says the project installs it from git, a directory, or a local path, so a
-    same-named public package's advisories and metadata do not apply to it.
+    says the project installs it from git, a directory, a local path, or another
+    registry, so a same-named public package's advisories and metadata do not apply to
+    it. An editable or virtual entry is another member of the workspace, or the project
+    itself, which its own extras may name.
     """
-    lock = project / "uv.lock"
-    if not lock.exists():
-        return {}
-    out: dict[str, str] = {}
-    for pkg in _read_toml(lock).get("package") or []:
-        source = pkg.get("source") or {}
-        if not pkg.get("name") or source.get("registry"):
+    for folder in _repository_folders(project):
+        if not (folder / "uv.lock").exists():
             continue
-        if source.get("editable") or source.get("virtual"):
+        return {
+            normalize_pypi_name(pkg["name"]): where
+            for pkg in _read_toml(folder / "uv.lock").get("package") or []
+            if pkg.get("name") and (where := _uv_elsewhere(pkg.get("source") or {}))
+        }
+    return {}
+
+
+def _tool_tables(project: Path) -> list[tuple[dict, dict]]:
+    """uv's and Poetry's tables in pyproject.toml, the project's own first, then those above it."""
+    tables = []
+    for folder in _repository_folders(project):
+        if (folder / "pyproject.toml").exists():
+            tool = _read_toml(folder / "pyproject.toml").get("tool") or {}
+            tables.append((tool.get("uv") or {}, tool.get("poetry") or {}))
+    return tables
+
+
+def _manifest_elsewhere(source: object, indexes: dict[str, str]) -> str | None:
+    """Where a manifest's own table takes a package from when that is not PyPI, else None."""
+    for entry in source if isinstance(source, list) else [source]:
+        if not isinstance(entry, dict):
             continue
-        out[normalize_pypi_name(pkg["name"])] = next(iter(source), "unknown")
-    return out
+        for kind in ("git", "url", "path", "file", "workspace"):
+            if entry.get(kind):
+                return f"a {kind} source"
+        index = str(entry.get("index") or entry.get("source") or "")
+        url = indexes.get(index.lower(), "")
+        if index and _host(url) not in PYPI_HOSTS:
+            return _origin(url) if url else f"the index {index!r}"
+    return None
+
+
+def _manifest_sources(project: Path) -> dict[str, str]:
+    """Canonical name -> source for what pyproject.toml itself takes from outside PyPI.
+
+    Not every project commits a uv.lock, and without one these tables alone say that a
+    plain `acme-billing>=1` is private. `tool.uv.sources` of a workspace's root hold for its
+    members, whose own come first. Poetry's say more about the packages that
+    `project.dependencies` names.
+    """
+    tables = _tool_tables(project)
+    indexes = {"pypi": "https://pypi.org/simple"}
+    marked: dict[str, object] = {}
+    for depth, (uv, poetry) in enumerate(tables):
+        for index in [*(uv.get("index") or []), *(poetry.get("source") or [])]:
+            if index.get("name") and index.get("url"):
+                indexes.setdefault(str(index["name"]).lower(), str(index["url"]))
+        sources = [uv.get("sources") or {}]
+        if depth == 0:
+            groups = (poetry.get("group") or {}).values()
+            sources += [t.get("dependencies") or {} for t in (poetry, *groups)]
+        for table in sources:
+            for name, source in table.items():
+                marked.setdefault(normalize_pypi_name(name), source)
+    return {
+        name: where
+        for name, source in marked.items()
+        if (where := _manifest_elsewhere(source, indexes))
+    }
 
 
 def _uv_all_locked(
@@ -428,9 +594,9 @@ def _uv_all_locked(
     """Every package uv.lock resolves, split by registry attestation.
 
     The lock includes the audited project itself as an editable or virtual source; that
-    entry is the subject, not a dependency. Git, directory, and path sources are
-    unverifiable against PyPI — a vendored fork at `../vendor/flask` must not inherit
-    PyPI flask's advisories, since vendoring a patched fork is a common way to fix
+    entry is the subject, not a dependency. Git, directory, path, and other-registry
+    sources are unverifiable against PyPI — a vendored fork at `../vendor/flask` must not
+    inherit PyPI flask's advisories, since vendoring a patched fork is a common way to fix
     exactly those. uv.lock does not mark which packages are development-only per entry,
     so the dev marker is None throughout.
     """
@@ -446,17 +612,17 @@ def _uv_all_locked(
         if source.get("editable") or source.get("virtual"):
             continue
         name = normalize_pypi_name(pkg["name"])
-        if source.get("registry"):
+        where = _uv_elsewhere(source)
+        if where is None:
             out.append(("PyPI", name, pkg["version"], None))
         else:
-            kind = next(iter(source), "unknown")
             unverifiable.append(
                 {
                     "ecosystem": "PyPI",
                     "name": name,
                     "version": pkg["version"],
                     "reason": (
-                        f"resolves from a {kind} source, not PyPI, so PyPI-keyed "
+                        f"resolves from {where}, not PyPI, so PyPI-keyed "
                         f"advisory data does not apply to it"
                     ),
                 }
@@ -470,7 +636,7 @@ def parse_pypi(project: Path) -> tuple[list[Dependency], list[str]]:
     if not specs:
         return [], notes
     locked = _uv_lock_versions(project)
-    non_registry = _uv_non_registry_sources(project)
+    non_registry = _manifest_sources(project) | _uv_non_registry_sources(project)
     deps = []
     for canonical, (raw, is_dev) in specs.items():
         version, source = _pypi_version(raw, locked, canonical)
@@ -479,7 +645,7 @@ def parse_pypi(project: Path) -> tuple[list[Dependency], list[str]]:
         if url:
             reason = f"resolves from {url}, not PyPI"
         elif canonical in non_registry:
-            reason = f"resolves from a {non_registry[canonical]} source, not PyPI"
+            reason = f"resolves from {non_registry[canonical]}, not PyPI"
         if reason:
             notes.append(f"`{canonical}` {reason}, so no registry or advisory data applies to it.")
         deps.append(
