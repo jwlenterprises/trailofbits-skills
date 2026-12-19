@@ -1,0 +1,13 @@
+{
+  "agents": [
+    "codex/agents/function-analyzer.toml"
+  ],
+  "mcpServers": {
+    "audit-context": {
+      "command": "node",
+      "args": [
+        "skills/audit-context-building/scripts/audit-context-mcp.mjs"
+      ]
+    }
+  }
+}

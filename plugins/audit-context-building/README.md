@@ -90,6 +90,23 @@ answer that turns out to be wrong.
 /plugin install trailofbits/skills/plugins/audit-context-building
 ```
 
+### Multi-harness support (Codex, Pi, and OpenCode)
+
+In addition to Claude Code's workflow (`workflows/audit-context.js`) and agent (`agents/function-analyzer.md`),
+this plugin ships native support for Codex, Pi, and OpenCode using shared Node 24 built-in tooling
+(`skills/audit-context-building/scripts/audit-context-lib.mjs`, `audit-context-helper.mjs`, and `audit-context-mcp.mjs`):
+
+- **Codex:** `codex/manifest.json` declares the `function_analyzer` custom agent role
+  (`codex/agents/function-analyzer.toml`) and the `audit-context` stdio MCP server enforcing `ORIENTATION_SCHEMA`,
+  `RECORD_SCHEMA`, on-disk prose checks, deterministic synthesis packets, and `>190` file merging.
+- **Pi:** `pi/manifest.json` declares `pi/audit-context.ts`, which registers `audit_context` and
+  `analyze_function` tools backed by isolated child `pi --mode json` runs with a terminating structured-output
+  extension (`pi/child-structured-output.ts`), subagent transcript storage, and rolled-up token usage on the
+  tool result.
+- **OpenCode:** `opencode/` is an OpenCode V2 server plugin (`opencode/index.mjs`) plus standalone subagent
+  definition (`opencode/agents/function-analyzer.md`) registering `function-analyzer`, `audit_context`, and
+  `analyze_function` over native OpenCode child sessions.
+
 ## Tests
 
 ```bash

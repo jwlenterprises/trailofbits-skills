@@ -1,0 +1,10 @@
+{
+  "name": "audit-context-building-opencode",
+  "version": "2.0.3",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode server plugin for Trail of Bits audit-context-building: registers the function-analyzer subagent and isolated audit_context / analyze_function workflow tools.",
+  "exports": {
+    ".": "./index.mjs"
+  }
+}
