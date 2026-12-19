@@ -25,31 +25,33 @@ import {
   buildSynthesisPacket,
   buildSynthesizePrompt,
   DEFAULT_LIMIT,
+  DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_FUNCTION_FILES,
   defaultStateDir,
   extractJsonObject,
+  finalizeAuditOutputs,
+  getDeadlineState,
   MAX_LIMIT,
-  mergeFunctionFiles,
-  renderFindingsMarkdown,
   safeInsideCwd,
   saveOrientation,
   saveRecord,
   slug,
+  stepDownEffort,
   validateOrientation,
   validateRecord,
   validateSynthesis,
-  writeAtomic,
 } from "../skills/audit-context-building/scripts/audit-context-lib.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CHILD_EXTENSION = join(HERE, "child-structured-output.ts");
 
-const DEFAULT_CONCURRENCY = 3;
-const MAX_CONCURRENCY = 4;
+const DEFAULT_CONCURRENCY = 4;
+const MAX_CONCURRENCY = 6;
 const CHILD_KILL_GRACE_MS = 3_000;
 const ORIENT_TIMEOUT_MS = 15 * 60 * 1000;
 const ANALYZE_TIMEOUT_MS = 10 * 60 * 1000;
-const SYNTHESIZE_TIMEOUT_MS = 15 * 60 * 1000;
+const SYNTHESIZE_TIMEOUT_MS = 20 * 60 * 1000;
+const SYNTHESIS_FLOOR_MS = 5 * 60 * 1000;
 
 type UsageCost = {
   input: number;
@@ -180,6 +182,56 @@ function resolveModelSpec(ctx: ToolContext): string | undefined {
   return envModel && envModel.trim() !== "" ? envModel : undefined;
 }
 
+/** Read supported thinking levels from Pi's agent-dir models.json so step-down never picks an invalid level. */
+async function supportedThinkingLevels(): Promise<string[] | null> {
+  const agentDir = process.env["ACCRUED_PI_AGENT_DIR"];
+  if (!agentDir || agentDir.trim() === "") return null;
+  const modelsPath = join(agentDir, "models.json");
+  if (!existsSync(modelsPath)) return null;
+  try {
+    const raw = JSON.parse(await readFile(modelsPath, "utf8")) as {
+      providers?: Record<
+        string,
+        { models?: { thinkingLevelMap?: Record<string, unknown> }[] }
+      >;
+    };
+    for (const provider of Object.values(raw.providers ?? {})) {
+      for (const model of provider.models ?? []) {
+        const map = model.thinkingLevelMap;
+        if (map && typeof map === "object") {
+          return Object.entries(map)
+            .filter(([, value]) => typeof value === "string" && value.trim() !== "")
+            .map(([level]) => level);
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function resolveAnalyzeThinking(
+  ctx: ToolContext,
+  override?: string,
+): Promise<string | undefined> {
+  if (typeof override === "string" && override.trim() !== "") {
+    return override.trim();
+  }
+  const parentLevel = ctx.thinkingLevel;
+  if (!parentLevel || parentLevel.trim() === "") return undefined;
+  const supported = await supportedThinkingLevels();
+  return stepDownEffort(parentLevel, supported) ?? parentLevel;
+}
+
+function clampChildTimeout(defaultMs: number, phase: "orient" | "analyze" | "synthesize"): number {
+  const deadline = getDeadlineState();
+  if (!deadline.hasDeadline || deadline.remainingMs === null) return defaultMs;
+  const reserve = phase === "synthesize" ? 30_000 : SYNTHESIS_FLOOR_MS;
+  const budget = Math.max(30_000, deadline.remainingMs - reserve);
+  return Math.min(defaultMs, budget);
+}
+
 function extractFinalAssistantText(messages: readonly Record<string, unknown>[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
@@ -207,6 +259,7 @@ type ChildRunOptions = {
   readonly label: string;
   readonly prompt: string;
   readonly systemPrompt?: string;
+  readonly thinkingLevel?: string;
   readonly tools: readonly string[];
   readonly cwd: string;
   readonly stateDir: string;
@@ -277,8 +330,9 @@ async function runPiChild(opts: ChildRunOptions): Promise<ChildRunResult> {
 
     const modelSpec = resolveModelSpec(opts.ctx);
     if (modelSpec) args.push("--model", modelSpec);
-    if (opts.ctx.thinkingLevel && opts.ctx.thinkingLevel.trim() !== "") {
-      args.push("--thinking", opts.ctx.thinkingLevel);
+    const thinking = opts.thinkingLevel ?? opts.ctx.thinkingLevel;
+    if (thinking && thinking.trim() !== "") {
+      args.push("--thinking", thinking);
     }
 
     if (opts.systemPrompt && opts.systemPrompt.trim() !== "") {
@@ -475,6 +529,7 @@ export default function auditContextPiExtension(pi: PiExtensionAPI): void {
       "Run the isolated Orient -> per-function Analyze -> Synthesize audit-context workflow",
     promptGuidelines: [
       "Always call audit_context instead of analyzing multiple functions inline in the main context window.",
+      "Run ONE bounded audit_context pass (default 40, max 80 production security-critical functions) rather than splitting the repository into many separate workflow slices.",
       "Pass outDir matching where the prompt asks for audit-context/ (e.g. 'security-review/audit-context') and findingsOut if a findings.md summary is requested.",
     ],
     parameters: {
@@ -509,6 +564,11 @@ export default function auditContextPiExtension(pi: PiExtensionAPI): void {
           maximum: MAX_CONCURRENCY,
           description: `Parallel function-analyzer workers (default: ${DEFAULT_CONCURRENCY}, max: ${MAX_CONCURRENCY})`,
         },
+        subagentThinking: {
+          type: "string",
+          description:
+            "Optional thinking level override for function-analyzer workers (default: stepped down one notch from parent effort while orient/synthesize stay at full parent effort)",
+        },
       },
     },
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -540,6 +600,12 @@ export default function auditContextPiExtension(pi: PiExtensionAPI): void {
           : DEFAULT_CONCURRENCY;
       const concurrency = Math.max(1, Math.min(requestedConc, MAX_CONCURRENCY));
 
+      const subagentThinkingOverride =
+        typeof params["subagentThinking"] === "string" && params["subagentThinking"].trim() !== ""
+          ? params["subagentThinking"].trim()
+          : undefined;
+      const analyzeThinking = await resolveAnalyzeThinking(ctx, subagentThinkingOverride);
+
       // Verify paths stay inside cwd before launching any subagent.
       const absOutDir = safeInsideCwd(cwd, outDir, "outDir");
       if (findingsOut) safeInsideCwd(cwd, findingsOut, "findingsOut");
@@ -552,7 +618,7 @@ export default function auditContextPiExtension(pi: PiExtensionAPI): void {
         onUpdate?.({ content: [{ type: "text", text }], details });
       };
 
-      // Phase 1: Orient
+      // Phase 1: Orient (runs at full parent reasoning effort)
       progress(`Phase 1/3 (Orient): mapping ${root}${focus ? ` (focus: ${focus})` : ""}...`, {
         phase: "orient",
       });
@@ -563,12 +629,13 @@ When finished, call the \`submit_orientation\` tool with the structured JSON obj
         phase: "orient",
         label: focus ?? root,
         prompt: orientPrompt,
+        thinkingLevel: ctx.thinkingLevel,
         tools: ["read", "grep", "find", "ls"],
         cwd,
         stateDir,
         ctx,
         signal,
-        timeoutMs: ORIENT_TIMEOUT_MS,
+        timeoutMs: clampChildTimeout(ORIENT_TIMEOUT_MS, "orient"),
       });
       addUsage(totalUsage, orientRes.usage);
 
@@ -603,10 +670,10 @@ When finished, call the \`submit_orientation\` tool with the structured JSON obj
       const selected = orientation.candidates.slice(0, limit);
       const dropped = orientation.candidates.slice(limit);
 
-      // Phase 2: Analyze (parallel isolated workers)
+      // Phase 2: Analyze (parallel isolated workers, stepped-down effort, deadline-aware wrap-up)
       progress(
-        `Phase 2/3 (Analyze): oriented ${orientation.modules.length} modules, ${orientation.candidates.length} candidates; analyzing top ${selected.length} (concurrency ${concurrency})...`,
-        { phase: "analyze", total: selected.length, completed: 0 },
+        `Phase 2/3 (Analyze): oriented ${orientation.modules.length} modules, ${orientation.candidates.length} candidates; analyzing top ${selected.length} (concurrency ${concurrency}${analyzeThinking ? `, thinking ${analyzeThinking}` : ""})...`,
+        { phase: "analyze", total: selected.length, completed: 0, analyzeThinking },
       );
 
       const systemPrompt = await buildFunctionAnalyzerSystemPrompt();
@@ -619,8 +686,17 @@ When finished, call the \`submit_orientation\` tool with the structured JSON obj
 
       let completed = 0;
       const failures: { function: string; file: string; error: string }[] = [];
+      const skippedForDeadline: string[] = [];
+      let deadlineWrapReason: string | null = null;
 
       await mapConcurrent(selected, concurrency, async (candidate, index) => {
+        if (signal?.aborted) return;
+        const dl = getDeadlineState();
+        if (dl.shouldWrapUp) {
+          deadlineWrapReason ??= dl.reason;
+          skippedForDeadline.push(`${candidate.name} (${candidate.file})`);
+          return;
+        }
         const analysisFile = `${outDir}/functions/${String(index + 1).padStart(2, "0")}-${slug(candidate.name)}.md`;
         const analyzePrompt = `${buildAnalyzePrompt({
           candidate,
@@ -635,12 +711,13 @@ After writing ${analysisFile}, call the \`submit_record\` tool with the compact 
           label: candidate.name,
           prompt: analyzePrompt,
           systemPrompt,
+          thinkingLevel: analyzeThinking,
           tools: ["read", "write", "grep", "find", "ls"],
           cwd,
           stateDir,
           ctx,
           signal,
-          timeoutMs: ANALYZE_TIMEOUT_MS,
+          timeoutMs: clampChildTimeout(ANALYZE_TIMEOUT_MS, "analyze"),
         });
         addUsage(totalUsage, res.usage);
         completed++;
@@ -654,8 +731,14 @@ After writing ${analysisFile}, call the \`submit_record\` tool with the compact 
           });
         }
         progress(
-          `Phase 2/3 (Analyze): ${completed}/${selected.length} done (${failures.length} failed)`,
-          { phase: "analyze", total: selected.length, completed, failed: failures.length },
+          `Phase 2/3 (Analyze): ${completed}/${selected.length} done (${failures.length} failed${skippedForDeadline.length ? `, ${skippedForDeadline.length} skipped for deadline` : ""})`,
+          {
+            phase: "analyze",
+            total: selected.length,
+            completed,
+            failed: failures.length,
+            skippedForDeadline: skippedForDeadline.length,
+          },
         );
       });
 
@@ -666,51 +749,52 @@ After writing ${analysisFile}, call the \`submit_record\` tool with the compact 
             {
               type: "text",
               text: JSON.stringify(
-                { error: "Every function analysis failed.", root, failures },
+                {
+                  error: "Every function analysis failed.",
+                  root,
+                  failures,
+                  skippedForDeadline,
+                  deadlineWrapReason,
+                },
                 null,
                 2,
               ),
             },
           ],
-          details: { phase: "analyze", failures },
+          details: { phase: "analyze", failures, skippedForDeadline, deadlineWrapReason },
           usage: totalUsage,
           isError: true,
         };
       }
 
-      // Phase 3: Synthesize
+      // Phase 3: Synthesize (runs at full parent reasoning effort)
       progress(
         `Phase 3/3 (Synthesize): building ${outDir}/DOSSIER.md from ${packet.analyzedCount} function records...`,
         { phase: "synthesize", analyzed: packet.analyzedCount },
       );
 
-      const synthPrompt = `${buildSynthesizePrompt({ root, outDir, packet })}
+      const synthPrompt = `${buildSynthesizePrompt({ root, outDir, packet, skippedForDeadline })}
 
 After writing ${outDir}/DOSSIER.md, call the \`submit_synthesis\` tool with the structured summary.`;
       const synthRes = await runPiChild({
         phase: "synthesize",
         label: "dossier",
         prompt: synthPrompt,
+        thinkingLevel: ctx.thinkingLevel,
         tools: ["read", "write", "grep", "find", "ls"],
         cwd,
         stateDir,
         ctx,
         signal,
-        timeoutMs: SYNTHESIZE_TIMEOUT_MS,
+        timeoutMs: clampChildTimeout(SYNTHESIZE_TIMEOUT_MS, "synthesize"),
       });
       addUsage(totalUsage, synthRes.usage);
 
-      const merged = await mergeFunctionFiles(cwd, outDir, {
+      const finalized = await finalizeAuditOutputs(cwd, outDir, stateDir, {
         maxFiles: DEFAULT_MAX_FUNCTION_FILES,
-        records: packet.records,
+        maxBytes: DEFAULT_MAX_FILE_BYTES,
+        findingsOut,
       });
-
-      let findingsWritten: string | null = null;
-      if (findingsOut) {
-        const absFindings = safeInsideCwd(cwd, findingsOut, "findingsOut");
-        await writeAtomic(absFindings, renderFindingsMarkdown(packet));
-        findingsWritten = findingsOut;
-      }
 
       const synthesis = (synthRes.data ?? {}) as {
         dossierFile?: string;
@@ -723,21 +807,28 @@ After writing ${outDir}/DOSSIER.md, call the \`submit_synthesis\` tool with the 
         root,
         focus,
         dossier: synthesis.dossierFile ?? `${outDir}/DOSSIER.md`,
+        dossierFiles: finalized.dossierFiles,
         synthesisError: synthRes.error ?? null,
-        findingsWritten,
-        functionsMerged: merged.merged,
-        functionFileCount: merged.afterCount,
-        analyzed: packet.records.map((r: { function: string; file: string; analysisFile: string }) => ({
-          function: r.function,
-          file: r.file,
-          analysis: r.analysisFile,
-        })),
+        findingsWritten: finalized.findingsWritten,
+        findingsFiles: finalized.findingsFiles,
+        functionsMerged: finalized.functions.merged,
+        functionFileCount: finalized.functions.afterCount,
+        analyzeThinking: analyzeThinking ?? null,
+        deadlineWrapReason,
+        skippedForDeadline,
+        analyzed: finalized.packet.records.map(
+          (r: { function: string; file: string; analysisFile: string }) => ({
+            function: r.function,
+            file: r.file,
+            analysis: r.analysisFile,
+          }),
+        ),
         failedAnalyses: failures,
         notAnalyzed: dropped.map((c) => `${c.name} (${c.file})`),
         trustBoundaries: synthesis.trustBoundaries ?? [],
         fragilityClusters: synthesis.fragilityClusters ?? [],
-        unenforcedAssumptions: packet.unenforcedAssumptions,
-        openQuestions: packet.openQuestions,
+        unenforcedAssumptions: finalized.packet.unenforcedAssumptions,
+        openQuestions: finalized.packet.openQuestions,
         unresolved: synthesis.unresolved ?? [],
       };
 
@@ -805,17 +896,19 @@ After writing ${outDir}/DOSSIER.md, call the \`submit_synthesis\` tool with the 
 
 After writing ${analysisFile}, call the \`submit_record\` tool with the compact RECORD_SCHEMA JSON.`;
 
+      const analyzeThinking = await resolveAnalyzeThinking(ctx);
       const res = await runPiChild({
         phase: "analyze",
         label: functionName,
         prompt: analyzePrompt,
         systemPrompt,
+        thinkingLevel: analyzeThinking,
         tools: ["read", "write", "grep", "find", "ls"],
         cwd,
         stateDir,
         ctx,
         signal,
-        timeoutMs: ANALYZE_TIMEOUT_MS,
+        timeoutMs: clampChildTimeout(ANALYZE_TIMEOUT_MS, "analyze"),
       });
 
       if (!res.data || res.error) {

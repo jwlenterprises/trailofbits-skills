@@ -7,22 +7,22 @@
 import { createInterface } from "node:readline";
 import {
   buildSynthesisPacket,
+  DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_FUNCTION_FILES,
   defaultStateDir,
+  finalizeAuditOutputs,
+  getDeadlineState,
   loadOrientation,
   loadRecords,
-  mergeFunctionFiles,
   ORIENTATION_SCHEMA,
   RECORD_SCHEMA,
-  renderFindingsMarkdown,
   safeInsideCwd,
   saveOrientation,
   saveRecord,
-  writeAtomic,
 } from "./audit-context-lib.mjs";
 
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "audit-context", version: "2.0.3" };
+const SERVER_INFO = { name: "audit-context", version: "2.0.4" };
 
 const TOOLS = [
   {
@@ -80,13 +80,14 @@ const TOOLS = [
   {
     name: "audit_context_finalize",
     description:
-      "Merge <outDir>/functions/*.md into one file per source file if more than maxFiles (default 190) exist, and optionally write deterministic findings.md listing all unenforced assumptions and open questions.",
+      "Merge <outDir>/functions/*.md into one file per source file if more than maxFiles (default 190) exist, split any file exceeding maxBytes (default 1.8 MB), and optionally write deterministic chunked findings.md listing all unenforced assumptions and open questions.",
     inputSchema: {
       type: "object",
       properties: {
         outDir: { type: "string" },
         stateDir: { type: "string" },
         maxFiles: { type: "integer", minimum: 1 },
+        maxBytes: { type: "integer", minimum: 1024 },
         findingsOut: {
           type: "string",
           description: 'Optional path to write findings Markdown (e.g. "security-review/findings.md")',
@@ -147,35 +148,39 @@ async function callTool(name, args) {
     }
     case "audit_context_save_record": {
       const res = await saveRecord(stateDir, args?.record, { cwd, checkFile: true });
-      return okResult({ ok: true, ...res });
+      return okResult({ ok: true, ...res, deadline: getDeadlineState() });
     }
     case "audit_context_synthesis_packet": {
       const packet = await buildSynthesisPacket(stateDir);
-      return okResult(packet);
+      return okResult({ ...packet, deadline: getDeadlineState() });
     }
     case "audit_context_finalize": {
       const maxFiles =
         typeof args?.maxFiles === "number" && Number.isInteger(args.maxFiles) && args.maxFiles > 0
           ? args.maxFiles
           : DEFAULT_MAX_FUNCTION_FILES;
-      const packet = await buildSynthesisPacket(stateDir);
-      const merged = await mergeFunctionFiles(cwd, outDir, {
+      const maxBytes =
+        typeof args?.maxBytes === "number" && Number.isInteger(args.maxBytes) && args.maxBytes >= 1024
+          ? args.maxBytes
+          : DEFAULT_MAX_FILE_BYTES;
+      const findingsOut =
+        typeof args?.findingsOut === "string" && args.findingsOut.trim() !== ""
+          ? args.findingsOut
+          : null;
+      const finalized = await finalizeAuditOutputs(cwd, outDir, stateDir, {
         maxFiles,
-        records: packet.records,
+        maxBytes,
+        findingsOut,
       });
-      let findingsWritten = null;
-      if (typeof args?.findingsOut === "string" && args.findingsOut.trim() !== "") {
-        const dest = safeInsideCwd(cwd, args.findingsOut, "findingsOut");
-        await writeAtomic(dest, renderFindingsMarkdown(packet));
-        findingsWritten = args.findingsOut;
-      }
       return okResult({
         ok: true,
-        analyzedCount: packet.analyzedCount,
-        unenforcedAssumptions: packet.unenforcedAssumptions.length,
-        openQuestions: packet.openQuestions.length,
-        functions: merged,
-        findingsWritten,
+        analyzedCount: finalized.packet.analyzedCount,
+        unenforcedAssumptions: finalized.packet.unenforcedAssumptions.length,
+        openQuestions: finalized.packet.openQuestions.length,
+        functions: finalized.functions,
+        dossierFiles: finalized.dossierFiles,
+        findingsWritten: finalized.findingsWritten,
+        findingsFiles: finalized.findingsFiles,
       });
     }
     case "audit_context_status": {
@@ -186,6 +191,7 @@ async function callTool(name, args) {
         oriented: orientation !== null,
         candidates: orientation?.candidates?.length ?? 0,
         analyzedCount: records.length,
+        deadline: getDeadlineState(),
         functions: records.map((r) => ({
           function: r.function,
           file: r.file,

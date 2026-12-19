@@ -6,16 +6,16 @@ import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import {
   buildSynthesisPacket,
+  DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_FUNCTION_FILES,
   defaultStateDir,
+  finalizeAuditOutputs,
+  getDeadlineState,
   loadOrientation,
   loadRecords,
-  mergeFunctionFiles,
-  renderFindingsMarkdown,
   safeInsideCwd,
   saveOrientation,
   saveRecord,
-  writeAtomic,
 } from "./audit-context-lib.mjs";
 
 async function readJsonInput(filePath) {
@@ -36,6 +36,7 @@ async function main() {
       "state-dir": { type: "string" },
       input: { type: "string" },
       "max-files": { type: "string" },
+      "max-bytes": { type: "string" },
       "findings-out": { type: "string" },
       "skip-file-check": { type: "boolean", default: false },
     },
@@ -61,38 +62,37 @@ async function main() {
         cwd,
         checkFile: !values["skip-file-check"],
       });
-      process.stdout.write(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
+      process.stdout.write(`${JSON.stringify({ ok: true, ...res, deadline: getDeadlineState() }, null, 2)}\n`);
       return;
     }
     case "synthesis-packet": {
       const packet = await buildSynthesisPacket(stateDir);
-      process.stdout.write(`${JSON.stringify(packet, null, 2)}\n`);
+      process.stdout.write(`${JSON.stringify({ ...packet, deadline: getDeadlineState() }, null, 2)}\n`);
       return;
     }
     case "finalize": {
       const maxFiles = values["max-files"]
         ? Number.parseInt(values["max-files"], 10)
         : DEFAULT_MAX_FUNCTION_FILES;
-      const packet = await buildSynthesisPacket(stateDir);
-      const merged = await mergeFunctionFiles(cwd, outDir, {
+      const maxBytes = values["max-bytes"]
+        ? Number.parseInt(values["max-bytes"], 10)
+        : DEFAULT_MAX_FILE_BYTES;
+      const finalized = await finalizeAuditOutputs(cwd, outDir, stateDir, {
         maxFiles,
-        records: packet.records,
+        maxBytes,
+        findingsOut: values["findings-out"] ?? null,
       });
-      let findingsWritten = null;
-      if (values["findings-out"]) {
-        const dest = safeInsideCwd(cwd, values["findings-out"], "findings-out");
-        await writeAtomic(dest, renderFindingsMarkdown(packet));
-        findingsWritten = values["findings-out"];
-      }
       process.stdout.write(
         `${JSON.stringify(
           {
             ok: true,
-            analyzedCount: packet.analyzedCount,
-            unenforcedAssumptions: packet.unenforcedAssumptions.length,
-            openQuestions: packet.openQuestions.length,
-            functions: merged,
-            findingsWritten,
+            analyzedCount: finalized.packet.analyzedCount,
+            unenforcedAssumptions: finalized.packet.unenforcedAssumptions.length,
+            openQuestions: finalized.packet.openQuestions.length,
+            functions: finalized.functions,
+            dossierFiles: finalized.dossierFiles,
+            findingsWritten: finalized.findingsWritten,
+            findingsFiles: finalized.findingsFiles,
           },
           null,
           2,
@@ -110,6 +110,7 @@ async function main() {
             oriented: orientation !== null,
             candidates: orientation?.candidates?.length ?? 0,
             analyzedCount: records.length,
+            deadline: getDeadlineState(),
             functions: records.map((r) => ({
               function: r.function,
               file: r.file,

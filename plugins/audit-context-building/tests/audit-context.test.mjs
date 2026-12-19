@@ -18,12 +18,16 @@ import { promisify } from "node:util";
 import {
   buildSynthesisPacket,
   defaultStateDir,
+  finalizeAuditOutputs,
+  getDeadlineState,
   mergeFunctionFiles,
   renderFindingsMarkdown,
   saveOrientation,
   saveRecord,
+  stepDownEffort,
   validateOrientation,
   validateRecord,
+  writeChunkedMarkdown,
 } from "../skills/audit-context-building/scripts/audit-context-lib.mjs";
 import opencodePlugin from "../opencode/index.mjs";
 import piExtension from "../pi/audit-context.ts";
@@ -198,6 +202,107 @@ describe("audit-context-lib", () => {
     assert.match(alphaContent, /fn1/);
     assert.match(alphaContent, /fn2/);
     assert.match(alphaContent, /fn3/);
+  });
+
+  it("steps down subagent reasoning effort across model ladders and computes deadline wrap-up", () => {
+    // Kimi / Ergo ladder
+    const kimi = ["off", "low", "medium", "high", "xhigh", "max"];
+    assert.equal(stepDownEffort("max", kimi), "high");
+    assert.equal(stepDownEffort("xhigh", kimi), "high");
+    assert.equal(stepDownEffort("high", kimi), "medium");
+    assert.equal(stepDownEffort("medium", kimi), "low");
+    assert.equal(stepDownEffort("low", kimi), "low");
+    assert.equal(stepDownEffort("off", kimi), "off");
+    assert.equal(stepDownEffort("none", kimi), "off");
+
+    // GLM 5.4 ladder (no medium)
+    const glm54 = ["low", "high", "max"];
+    assert.equal(stepDownEffort("max", glm54), "high");
+    assert.equal(stepDownEffort("high", glm54), "low");
+
+    // Gemma / Nova / gpt-oss ladder
+    const three = ["low", "medium", "high"];
+    assert.equal(stepDownEffort("high", three), "medium");
+
+    // No efforts (MiniMax / Devstral)
+    assert.equal(stepDownEffort(undefined, []), undefined);
+
+    // Without env deadline
+    const noDl = getDeadlineState({ deadlineMs: null, now: 1_000_000 });
+    assert.equal(noDl.hasDeadline, false);
+    assert.equal(noDl.shouldWrapUp, false);
+
+    // 6h run with 2h left -> keep going
+    const plenty = getDeadlineState({
+      now: 1_000_000,
+      deadlineMs: 1_000_000 + 120 * 60_000,
+      timeoutMs: 360 * 60_000,
+    });
+    assert.equal(plenty.hasDeadline, true);
+    assert.equal(plenty.shouldWrapUp, false);
+
+    // 6h run with 30m left (< 45m reserve) -> wrap up
+    const wrap = getDeadlineState({
+      now: 1_000_000,
+      deadlineMs: 1_000_000 + 30 * 60_000,
+      timeoutMs: 360 * 60_000,
+    });
+    assert.equal(wrap.shouldWrapUp, true);
+    assert.match(wrap.reason, /wrap-up reserve/);
+
+    // Short 20m run -> 25% reserve = 5m (not 45m)
+    const shortOk = getDeadlineState({
+      now: 1_000_000,
+      deadlineMs: 1_000_000 + 10 * 60_000,
+      timeoutMs: 20 * 60_000,
+    });
+    assert.equal(shortOk.shouldWrapUp, false);
+    const shortWrap = getDeadlineState({
+      now: 1_000_000,
+      deadlineMs: 1_000_000 + 4 * 60_000,
+      timeoutMs: 20 * 60_000,
+    });
+    assert.equal(shortWrap.shouldWrapUp, true);
+  });
+
+  it("splits oversized Markdown files cleanly and removes stale parts on rewrite", async () => {
+    const outFile = join(workDir, "security-review", "findings.md");
+    const big =
+      "# Audit Context Findings\n\n" +
+      Array.from({ length: 40 }, (_, i) => `- **U-${String(i + 1).padStart(3, "0")}** ` + "x".repeat(120)).join("\n\n");
+    const parts = await writeChunkedMarkdown(outFile, big, { maxBytes: 1500 });
+    assert.ok(parts.length >= 3, `expected >=3 chunks, got ${parts.length}`);
+    for (const p of parts) {
+      const text = await readFile(p, "utf8");
+      assert.ok(Buffer.byteLength(text, "utf8") <= 1500);
+    }
+    const part2 = await readFile(join(workDir, "security-review", "findings-part-2.md"), "utf8");
+    assert.match(part2, /\(Part 2\)/);
+
+    // Rewriting smaller content removes stale -part-N.md siblings
+    const smallParts = await writeChunkedMarkdown(outFile, "# Audit Context Findings\n\nSmall.\n", {
+      maxBytes: 1500,
+    });
+    assert.equal(smallParts.length, 1);
+    const remaining = await readdir(join(workDir, "security-review"));
+    assert.deepEqual(remaining, ["findings.md"]);
+
+    // finalizeAuditOutputs splits DOSSIER.md + findings.md when over maxBytes
+    await mkdir(join(workDir, "audit-context", "functions"), { recursive: true });
+    const fnPath = "audit-context/functions/01-verifyToken.md";
+    await writeFile(join(workDir, fnPath), makeProse("verifyToken", "src/auth.ts"));
+    await writeFile(
+      join(workDir, "audit-context", "DOSSIER.md"),
+      "# Dossier\n\n" + Array.from({ length: 30 }, (_, i) => `Section ${i}: ` + "y".repeat(120)).join("\n\n"),
+    );
+    const stateDir = await defaultStateDir(workDir, "audit-context");
+    await saveRecord(stateDir, makeRecord("verifyToken", "src/auth.ts", fnPath), { cwd: workDir });
+    const fin = await finalizeAuditOutputs(workDir, "audit-context", stateDir, {
+      maxBytes: 1500,
+      findingsOut: "security-review/findings.md",
+    });
+    assert.ok(fin.dossierFiles.length >= 2);
+    assert.equal(fin.findingsFiles.length, 1);
   });
 });
 
@@ -442,10 +547,35 @@ process.stdout.write(JSON.stringify({
     const prevExt = process.env.ACCRUED_PI_EXTENSION;
     const prevEffort = process.env.ACCRUED_PI_EFFORT_FIELD;
     const prevAgentDir = process.env.ACCRUED_PI_AGENT_DIR;
+    const agentDir = join(workDir, "agent-dir");
+    await mkdir(agentDir, { recursive: true });
+    await writeFile(
+      join(agentDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          "amazon-bedrock": {
+            models: [
+              {
+                id: "us.amazon.ergo-1.0",
+                thinkingLevelMap: {
+                  off: null,
+                  minimal: null,
+                  low: "low",
+                  medium: "medium",
+                  high: "high",
+                  xhigh: "xhigh",
+                  max: "max",
+                },
+              },
+            ],
+          },
+        },
+      }),
+    );
     process.env.ACCRUED_PI_CLI = fakePi;
     process.env.ACCRUED_PI_EXTENSION = fakeAccruedExt;
     process.env.ACCRUED_PI_EFFORT_FIELD = "reasoning.effort";
-    process.env.ACCRUED_PI_AGENT_DIR = join(workDir, "agent-dir");
+    process.env.ACCRUED_PI_AGENT_DIR = agentDir;
 
     try {
       const tools = new Map();
@@ -478,6 +608,7 @@ process.stdout.write(JSON.stringify({
       assert.equal(summary.unenforcedAssumptions.length, 2);
       assert.equal(summary.openQuestions.length, 2);
       assert.equal(summary.findingsWritten, "security-review/findings.md");
+      assert.equal(summary.analyzeThinking, "high");
 
       // 4 children ran (1 orient + 2 analyze + 1 synthesize) => 4x usage
       assert.equal(result.usage.input, 400);
@@ -490,7 +621,7 @@ process.stdout.write(JSON.stringify({
       const subTranscripts = await readdir(join(sessionDir, "subagents"));
       assert.equal(subTranscripts.length, 4);
 
-      // Every child inherited accrued extension + effort-field + model + thinking
+      // Orient & synthesize stay at parent 'max'; analyze steps down one notch to 'high'
       const invs = (await readFile(invokedLog, "utf8"))
         .trim()
         .split("\n")
@@ -500,7 +631,10 @@ process.stdout.write(JSON.stringify({
         assert.ok(inv.args.includes(fakeAccruedExt));
         assert.ok(inv.args.includes("--effort-field=reasoning.effort"));
         assert.ok(inv.args.includes("amazon-bedrock/us.amazon.ergo-1.0"));
-        assert.ok(inv.args.includes("max"));
+        const tIdx = inv.args.indexOf("--thinking");
+        assert.ok(tIdx !== -1);
+        const expectedThinking = inv.phase === "analyze" ? "high" : "max";
+        assert.equal(inv.args[tIdx + 1], expectedThinking);
       }
 
       const findings = await readFile(join(workDir, "security-review/findings.md"), "utf8");
@@ -515,6 +649,98 @@ process.stdout.write(JSON.stringify({
       else process.env.ACCRUED_PI_EFFORT_FIELD = prevEffort;
       if (prevAgentDir === undefined) delete process.env.ACCRUED_PI_AGENT_DIR;
       else process.env.ACCRUED_PI_AGENT_DIR = prevAgentDir;
+    }
+  });
+
+  it("wraps up analyze phase early when ACCRUED_RUN_DEADLINE_MS enters reserve and still synthesizes", async () => {
+    const fakePi = join(workDir, "fake-pi-dl.mjs");
+    const countFile = join(workDir, "analyze-count.txt");
+    await writeFile(countFile, "0");
+    await writeFile(
+      fakePi,
+      `#!/usr/bin/env node
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+const phase = process.env.AUDIT_CONTEXT_PHASE;
+const outFile = process.env.AUDIT_CONTEXT_OUT_FILE;
+const cwd = process.env.AUDIT_CONTEXT_CWD;
+const args = process.argv.slice(2);
+
+if (phase === "orient") {
+  writeFileSync(outFile, JSON.stringify(${JSON.stringify(SAMPLE_ORIENTATION)}));
+} else if (phase === "analyze") {
+  const n = Number(readFileSync(${JSON.stringify(countFile)}, "utf8")) + 1;
+  writeFileSync(${JSON.stringify(countFile)}, String(n));
+  const prompt = args[args.length - 1];
+  const fnMatch = prompt.match(/Analyze (\\S+) in (\\S+)/);
+  const pathMatch = prompt.match(/Write the full prose analysis to (\\S+)\\./);
+  const abs = join(cwd, pathMatch[1]);
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, ${JSON.stringify(makeProse("PLACEHOLDER", "src/auth.ts"))}.replace("PLACEHOLDER", fnMatch[1]));
+  writeFileSync(outFile, JSON.stringify({
+    function: fnMatch[1],
+    file: fnMatch[2],
+    lines: "L10-L42",
+    analysisFile: pathMatch[1],
+    invariants: [{ claim: "checked", evidence: "L12" }],
+    assumptions: [{ claim: "bounded", establishedBy: "nothing found" }],
+    calls: [],
+    openQuestions: []
+  }));
+} else if (phase === "synthesize") {
+  const dossierPath = join(cwd, "audit-context/DOSSIER.md");
+  mkdirSync(dirname(dossierPath), { recursive: true });
+  writeFileSync(dossierPath, "# Dossier\\n\\n" + "Wrapped up cleanly before deadline with analyzed functions.\\n".repeat(4));
+  writeFileSync(outFile, JSON.stringify({
+    dossierFile: "audit-context/DOSSIER.md",
+    trustBoundaries: [],
+    fragilityClusters: [],
+    unresolved: []
+  }));
+}
+process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } }) + "\\n");
+`,
+    );
+    await chmod(fakePi, 0o755);
+
+    // Pre-seed one analyzed record so synthesis can run even when deadline triggers before candidate #1
+    const prevCli = process.env.ACCRUED_PI_CLI;
+    const prevDl = process.env.ACCRUED_RUN_DEADLINE_MS;
+    const prevTo = process.env.ACCRUED_RUN_TIMEOUT_MS;
+    process.env.ACCRUED_PI_CLI = fakePi;
+    process.env.ACCRUED_RUN_DEADLINE_MS = String(Date.now() + 10 * 60_000);
+    process.env.ACCRUED_RUN_TIMEOUT_MS = String(360 * 60_000);
+
+    try {
+      await mkdir(join(workDir, "audit-context", "functions"), { recursive: true });
+      const seededFile = "audit-context/functions/01-verifyToken.md";
+      await writeFile(join(workDir, seededFile), makeProse("verifyToken", "src/auth.ts"));
+      const stateDir = await defaultStateDir(workDir, "audit-context");
+      await saveRecord(stateDir, makeRecord("verifyToken", "src/auth.ts", seededFile), { cwd: workDir });
+
+      const tools = new Map();
+      piExtension({ registerTool: (t) => tools.set(t.name, t) });
+      const res = await tools.get("audit_context").execute(
+        "call-dl",
+        { path: ".", outDir: "audit-context", limit: 2, concurrency: 1 },
+        undefined,
+        undefined,
+        { cwd: workDir, thinkingLevel: "high" },
+      );
+      assert.equal(res.isError, false);
+      const summary = JSON.parse(res.content[0].text);
+      assert.equal(summary.skippedForDeadline.length, 2);
+      assert.match(summary.deadlineWrapReason, /wrap-up reserve/);
+      assert.equal(Number(await readFile(countFile, "utf8")), 0);
+      assert.equal(summary.dossier, "audit-context/DOSSIER.md");
+    } finally {
+      if (prevCli === undefined) delete process.env.ACCRUED_PI_CLI;
+      else process.env.ACCRUED_PI_CLI = prevCli;
+      if (prevDl === undefined) delete process.env.ACCRUED_RUN_DEADLINE_MS;
+      else process.env.ACCRUED_RUN_DEADLINE_MS = prevDl;
+      if (prevTo === undefined) delete process.env.ACCRUED_RUN_TIMEOUT_MS;
+      else process.env.ACCRUED_RUN_TIMEOUT_MS = prevTo;
     }
   });
 });
@@ -640,6 +866,7 @@ describe("manifests and Codex agent TOML", () => {
     );
     assert.match(agentToml, /^name = "function_analyzer"$/m);
     assert.match(agentToml, /^description = "/m);
+    assert.match(agentToml, /^model_reasoning_effort = "high"$/m);
     assert.match(agentToml, /^developer_instructions = """/m);
 
     const piManifest = JSON.parse(await readFile(join(PLUGIN_ROOT, "pi/manifest.json"), "utf8"));

@@ -97,15 +97,18 @@ this plugin ships native support for Codex, Pi, and OpenCode using shared Node 2
 (`skills/audit-context-building/scripts/audit-context-lib.mjs`, `audit-context-helper.mjs`, and `audit-context-mcp.mjs`):
 
 - **Codex:** `codex/manifest.json` declares the `function_analyzer` custom agent role
-  (`codex/agents/function-analyzer.toml`) and the `audit-context` stdio MCP server enforcing `ORIENTATION_SCHEMA`,
-  `RECORD_SCHEMA`, on-disk prose checks, deterministic synthesis packets, and `>190` file merging.
+  (`codex/agents/function-analyzer.toml`, stepped down to `model_reasoning_effort = "high"`) and the
+  `audit-context` stdio MCP server enforcing `ORIENTATION_SCHEMA`, `RECORD_SCHEMA`, on-disk prose checks,
+  deterministic synthesis packets, deadline wrap-up signaling (`ACCRUED_RUN_DEADLINE_MS`), `>190` file
+  merging, and `>1.8 MB` file splitting.
 - **Pi:** `pi/manifest.json` declares `pi/audit-context.ts`, which registers `audit_context` and
   `analyze_function` tools backed by isolated child `pi --mode json` runs with a terminating structured-output
-  extension (`pi/child-structured-output.ts`), subagent transcript storage, and rolled-up token usage on the
-  tool result.
+  extension (`pi/child-structured-output.ts`), stepped-down `function-analyzer` thinking level (keeping
+  `orient` and `synthesize` at full parent effort), deadline-aware wrap-up, subagent transcript storage, and
+  rolled-up token usage on the tool result.
 - **OpenCode:** `opencode/` is an OpenCode V2 server plugin (`opencode/index.mjs`) plus standalone subagent
   definition (`opencode/agents/function-analyzer.md`) registering `function-analyzer`, `audit_context`, and
-  `analyze_function` over native OpenCode child sessions.
+  `analyze_function` over native OpenCode child sessions with deadline-aware wrap-up and chunked finalization.
 
 ## Tests
 

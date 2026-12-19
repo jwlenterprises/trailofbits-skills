@@ -29,42 +29,58 @@ runtime provides:
 
 ### Claude Code (Workflow tool available)
 
-- **A codebase, or more than one function** — run `/audit-context-building:audit-context <path>`. It orients,
-  analyzes each function in its own subagent, and writes `audit-context/DOSSIER.md` plus one file per
-  function under `audit-context/functions/`. Only compact records return here.
+- **A codebase, or more than one function** — run `/audit-context-building:audit-context <path>` once in a
+  single bounded pass (default 40, max 80 production security-critical functions — do not split the repo into
+  many separate workflow slices). It orients, analyzes each function in its own `function-analyzer` subagent
+  (stepped down to `high` effort), wraps up before the run deadline, and writes `audit-context/DOSSIER.md` plus
+  one file per function under `audit-context/functions/`. Only compact records (including full unenforced
+  assumptions and open questions) return here.
+- **Deterministic post-processing** — never spawn LLM subagents to paraphrase open questions, merge files, or
+  format `findings.md`; use `scripts/audit-context-helper.mjs finalize` when merging >190 files or splitting
+  files past 1.8 MB.
 - **A single function** — dispatch the `audit-context-building:function-analyzer` agent at it. It writes its
   prose to disk and returns a record.
 
 ### Pi and OpenCode (`audit_context` / `analyze_function` tools available)
 
-- **A codebase, module, or multiple functions** — call `audit_context` with `{ path, outDir, focus, findingsOut, limit }`.
-  Pass the output directory requested by the caller (e.g. `security-review/audit-context` and
-  `findingsOut: "security-review/findings.md"`). For a large repository, scope deliberate slices with `focus`
-  so every critical area is covered without exceeding the run's time budget.
+- **A codebase, module, or multiple functions** — call `audit_context` **once** with
+  `{ path, outDir, focus, findingsOut, limit }` (default `limit: 40`, max `80`, prioritizing production runtime
+  and security-critical functions; summarize CI, evals, tests, and dev scripts rather than slicing the repo
+  into many separate workflow runs). Pass the output directory requested by the caller (e.g.
+  `security-review/audit-context` and `findingsOut: "security-review/findings.md"`).
 - **A single function** — call `analyze_function` with `{ functionName, file, outDir, analysisFile }`.
 
-Both tools run isolated child sessions, validate every function record and its prose file on disk, collect
-every `nothing found` assumption verbatim, merge `functions/` past 190 files, and return only compact JSON.
+Both tools run isolated child sessions (with `function-analyzer` stepped down one reasoning notch while
+`orient` and `synthesize` keep full parent effort), stop launching new analyses when approaching the run's
+wrap-up deadline (`ACCRUED_RUN_DEADLINE_MS`), validate every function record and its prose file on disk,
+collect every `nothing found` assumption and open question verbatim, merge `functions/` past 190 files, split
+any file exceeding 1.8 MB, and return only compact JSON.
 
 ### Codex (native subagents + `audit-context` MCP tools or helper script)
 
-When neither Claude Code's `Workflow` tool nor `audit_context` is available, run the same three phases with
-parallel subagents (`function_analyzer` agent role when installed) and the bundled validator/aggregator
+When neither Claude Code's `Workflow` tool nor `audit_context` is available, run the same three phases in ONE
+bounded production-first pass (typically 40–80 high-impact production functions; summarize CI, evals, tests,
+and dev scripts rather than deep-analyzing them) with parallel subagents (`function_analyzer` agent role, which
+runs at `high` reasoning effort while the parent stays at full effort) and the bundled validator/aggregator
 (`audit_context_save_orientation`, `audit_context_save_record`, `audit_context_synthesis_packet`,
 `audit_context_finalize` MCP tools, or `node scripts/audit-context-helper.mjs`):
 
-1. **Orient** — map modules, entrypoints, actors, persistent state, and rank the highest-leverage functions
-   (skip getters, setters, and pass-throughs). Persist the orientation with `audit_context_save_orientation`.
+1. **Orient** — map modules, entrypoints, actors, persistent state, and rank up to 80 highest-leverage
+   production security-critical functions (skip getters, setters, pass-throughs, and non-production boilerplate).
+   Persist the orientation with `audit_context_save_orientation`.
 2. **Analyze in parallel subagents** — dispatch `function_analyzer` subagents (one function or small cohesive
    group per subagent). Each subagent writes thorough prose to `<outDir>/functions/` following
    [ANALYSIS_FORMAT.md](resources/ANALYSIS_FORMAT.md), validates and saves its compact `RECORD_SCHEMA` JSON
    with `audit_context_save_record`, and returns ONLY the compact record — never prose. Never replace manual
    analysis with AST-scraping scripts or `"Not assessed"` placeholders; `audit_context_save_record` rejects them.
+   Check the `deadline.shouldWrapUp` flag returned by `audit_context_save_record` / `audit_context_status`: if
+   `true`, stop launching new analyzers and proceed directly to Phase 3 so synthesis and finalization finish cleanly.
 3. **Synthesize and finalize** — call `audit_context_synthesis_packet` to retrieve the compact records,
    verbatim unenforced assumptions (`nothing found`), and open questions. Write `<outDir>/DOSSIER.md` covering
    state invariants, end-to-end flows, trust boundaries, fragility clusters, and every unenforced assumption
-   and open question. Finish with `audit_context_finalize` (merges >190 files into one file per source file
-   and writes `findings.md` when requested).
+   and open question. Finish with `audit_context_finalize` (merges >190 files into one file per source file,
+   splits files exceeding 1.8 MB, and writes deterministic chunked `findings.md` when requested — never spawn
+   LLM post-processing agents to reformat or paraphrase records).
 
 Then work from what comes back: the index, the unenforced assumptions, the open questions. Read a function's
 file when you need its detail.

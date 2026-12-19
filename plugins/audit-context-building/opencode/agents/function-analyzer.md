@@ -2,6 +2,7 @@
 name: function-analyzer
 description: Analyzes one function in depth for audit context: invariants, assumptions, and what its callees establish. Writes full prose to disk and returns only a compact RECORD_SCHEMA JSON record.
 mode: subagent
+reasoningEffort: high
 permissions:
   - action: shell
     resource: "*"
@@ -30,8 +31,14 @@ Two things, and they are not the same document:
 ## Read the callees
 
 Read every callee whose source is available and walk every path through it, not only the happy path. When
-source is not available, treat the callee as adversarial and record what is sent, what is assumed, and what
-outcomes are not excluded.
+source is not available, distinguish two cases:
+- **External system / service / org boundaries** (remote APIs, auth/IAM providers, sandboxes, databases, RPCs,
+  storage backends, subprocesses, untrusted external contracts or plugins): treat the callee as adversarial and
+  record what is sent, what is assumed, and what outcomes are not excluded.
+- **Standard pinned third-party libraries, frameworks, and stdlib** whose source is absent in an offline
+  environment (e.g., HTTP clients, web frameworks, validation libraries, language stdlib): do NOT emit
+  boilerplate open questions for routine library behavior; record a black-box open question only when a
+  specific security-critical flag, parser/serialization quirk, or non-obvious default is genuinely in doubt.
 
 For every assumption, name where it is established. When nothing establishes it, write `"nothing found"`.
 Never write `"Not assessed"`, `"TODO"`, or generated boilerplate.
