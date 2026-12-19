@@ -170,7 +170,7 @@ assumption is recorded as an unenforced assumption, not as a bug.`
 
 phase('Orient')
 
-const scopeLine = focus ? `Restrict the scan to ${focus} and anything it calls.` : 'Cover the whole codebase.'
+const scopeLine = focus ? `Restrict the scan to ${focus} and anything it calls.` : 'Map the repository in one unified pass.'
 
 const orientation = await agent(
   `Map the codebase at ${root} well enough to decide where depth is warranted. ${scopeLine}
@@ -178,10 +178,13 @@ const orientation = await agent(
 Read broadly and shallowly. Identify the modules and what each is for, the entrypoints reachable from outside
 and by whom, the actors and how much each is trusted, and the state that outlives a single call.
 
-Then rank the functions that warrant per-function analysis. Rank by how much of the system's correctness rests
-on them: functions that validate untrusted input, enforce a bound or a permission, mutate shared state, or sit
-on a path between an untrusted actor and that state. Skip getters, setters, and pass-throughs. Order the list
-most important first. Return at most 40 candidates.
+Then rank the production runtime and security-critical functions that warrant per-function analysis. Rank by
+how much of the system's security and correctness rests on them: functions that validate untrusted input,
+enforce authentication/authorization or tenant isolation, construct queries/commands/paths, drive sandboxes or
+execution, cross outbound trust boundaries, handle cryptography/secrets, or mutate shared state. Skip getters,
+setters, and pass-throughs, and summarize CI workflows, eval harnesses, test suites, and dev/operator scripts
+in modules rather than spending per-function candidate slots on them unless focus targets them. Order the list
+most important first. Return at most 80 candidates for this single bounded run.
 
 ${PURE_CONTEXT}`,
   { schema: ORIENTATION_SCHEMA, label: 'orient', phase: 'Orient' },
@@ -191,21 +194,21 @@ if (!orientation || orientation.candidates.length === 0) {
   return { error: 'Orientation found no functions worth analyzing.', root, orientation }
 }
 
-// Keep the fan-out inside the session's size guideline. Budget-aware when the user set one, but capped
-// either way: a large budget is permission to go deeper, not a reason to analyze every getter in the repo.
-const DEFAULT_LIMIT = 12
-const MAX_LIMIT = 40
-const budgeted = budget.total ? Math.max(4, Math.floor(budget.remaining() / 60_000)) : DEFAULT_LIMIT
+// Keep the fan-out in one bounded production-first pool rather than multiplying into many separate slices.
+const DEFAULT_LIMIT = 40
+const MAX_LIMIT = 80
+const WRAPUP_RESERVE_MS = 45 * 60_000
+const budgeted = budget.total ? Math.max(8, Math.floor(budget.remaining() / 60_000)) : DEFAULT_LIMIT
 const limit = Math.min(target.limit ?? budgeted, MAX_LIMIT)
 const selected = orientation.candidates.slice(0, limit)
-const dropped = orientation.candidates.length - selected.length
+const dropped = orientation.candidates.slice(limit)
 
 log(
   `Oriented: ${orientation.modules.length} modules, ${orientation.entrypoints.length} entrypoints, ` +
     `${orientation.candidates.length} candidates. Analyzing ${selected.length}.`,
 )
-if (dropped > 0) {
-  log(`Not analyzed (${dropped}, ranked below the cut): ${orientation.candidates.slice(limit).map(c => c.name).join(', ')}`)
+if (dropped.length > 0) {
+  log(`Not analyzed (${dropped.length}, ranked below the cut): ${dropped.map(c => c.name).join(', ')}`)
 }
 
 phase('Analyze')
@@ -221,9 +224,16 @@ const context = JSON.stringify({
 // signatures carrying parameter lists, and Rust paths all appear verbatim in a codebase index.
 const slug = name => name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'function'
 
+const skippedForDeadline = []
+const effectiveReserveMs = budget.total ? Math.min(WRAPUP_RESERVE_MS, Math.floor(budget.total * 0.25)) : 0
+
 const records = (
-  await pipeline(selected, (candidate, _item, index) =>
-    agent(
+  await pipeline(selected, (candidate, _item, index) => {
+    if (effectiveReserveMs > 0 && budget.remaining() <= effectiveReserveMs) {
+      skippedForDeadline.push(`${candidate.name} (${candidate.file})`)
+      return null
+    }
+    return agent(
       `Analyze ${candidate.name} in ${candidate.file} (repo root ${root}). It was selected because: ${candidate.why}
 
 System context established so far:
@@ -237,7 +247,9 @@ Follow every call this function makes. When the callee's source is available, re
 'propagates' what the caller depends on the callee to establish. If a precondition the caller relies on is
 only established inside a callee, or only on some of the callee's paths, that belongs in 'assumptions' with
 'establishedBy' naming exactly where. If nothing establishes it, say "nothing found". When source is not
-available, treat the callee as adversarial and record what is assumed about it.
+available: treat external system/service/sandbox/DB boundaries as adversarial and record what is assumed about
+them, but do NOT emit routine boilerplate open questions for standard pinned libraries/frameworks/stdlib unless
+a specific security-critical flag, parser quirk, or non-obvious default is actually in doubt.
 
 Cite line numbers for every claim. Where you cannot, do not assert it — put it in openQuestions as
 "unclear; need to inspect X". Length is not a goal: a short record with cited claims beats a long one with
@@ -250,24 +262,53 @@ ${PURE_CONTEXT}`,
         label: candidate.name,
         phase: 'Analyze',
       },
-    ),
-  )
+    )
+  })
 ).filter(Boolean)
 
 if (records.length === 0) {
-  return { error: 'Every function analysis failed.', root, selected }
+  return { error: 'Every function analysis failed.', root, selected, skippedForDeadline }
 }
 
-log(`Analyzed ${records.length}/${selected.length}. Prose written to ${outDir}/functions/.`)
+log(
+  `Analyzed ${records.length}/${selected.length}` +
+    `${skippedForDeadline.length ? ` (${skippedForDeadline.length} skipped for deadline wrap-up)` : ''}. ` +
+    `Prose written to ${outDir}/functions/.`,
+)
 
 phase('Synthesize')
 
-// Genuine barrier: the system model needs every record at once to derive cross-function invariants.
-const unestablished = records.flatMap(r =>
+// Genuine barrier: preserve full structured metadata for both unenforced assumptions and open questions.
+const unenforcedAssumptions = records.flatMap(r =>
   (r.assumptions ?? [])
     .filter(a => /nothing found/i.test(a.establishedBy ?? ''))
-    .map(a => `${r.function}: ${a.claim}`),
+    .map(a => ({
+      function: r.function,
+      file: r.file,
+      lines: r.lines ?? '',
+      claim: a.claim,
+      establishedBy: a.establishedBy,
+      analysisFile: r.analysisFile,
+    })),
 )
+const openQuestions = records.flatMap(r =>
+  (r.openQuestions ?? [])
+    .filter(q => typeof q === 'string' && q.trim().length > 0)
+    .map(q => ({
+      function: r.function,
+      file: r.file,
+      lines: r.lines ?? '',
+      question: q.trim(),
+      analysisFile: r.analysisFile,
+    })),
+)
+const unestablishedLines = unenforcedAssumptions.map(
+  a => `${a.function} (${a.file}${a.lines ? ` ${a.lines}` : ''}): ${a.claim}`,
+)
+const deadlineNote =
+  skippedForDeadline.length > 0
+    ? `\n\nNote: ${skippedForDeadline.length} lower-priority candidate(s) were skipped to stay within the wrap-up reserve (${skippedForDeadline.slice(0, 15).join(', ')}). Record this coverage boundary honestly in the dossier.`
+    : ''
 
 const synthesis = await agent(
   `Build the system model for ${root} from the per-function records below. Write it to ${outDir}/DOSSIER.md
@@ -276,21 +317,22 @@ using the Write tool, and return the structured summary.
 Orientation:
 ${JSON.stringify({ modules: orientation.modules, actors: orientation.actors, entrypoints: orientation.entrypoints, state: orientation.state })}
 
-Per-function records:
+Per-function records (${records.length}):
 ${JSON.stringify(records)}
 
 The per-function prose is on disk under ${outDir}/functions/ — read any of it you need.
 
 The dossier covers: how each piece of state is read and written across functions and what invariant that
 implies; the end-to-end flows and how state moves through them; which actor can reach which entrypoint and
-what that reaches in turn; and where complexity concentrates.
+what that reaches in turn; and where complexity concentrates. Organize by subsystem and cross-module trust
+boundary.${deadlineNote}
 
 Derive the cross-function invariants — the ones no single record could state because they only hold across
 functions. Where two records disagree, say so and cite both rather than picking one. Carry every open
 question forward; an honest unresolved list is the most useful part of this document for whoever hunts next.
 
 These assumptions were recorded as established by nothing:
-${unestablished.length > 0 ? unestablished.join('\n') : '(none)'}
+${unestablishedLines.length > 0 ? unestablishedLines.join('\n') : '(none)'}
 Carry them into the dossier verbatim, as unenforced assumptions. Do not upgrade them into findings.
 
 ${PURE_CONTEXT}`,
@@ -300,10 +342,12 @@ ${PURE_CONTEXT}`,
 return {
   root,
   dossier: synthesis?.dossierFile ?? `${outDir}/DOSSIER.md`,
-  analyzed: records.map(r => ({ function: r.function, file: r.file, analysis: r.analysisFile })),
-  notAnalyzed: orientation.candidates.slice(limit).map(c => c.name),
+  analyzed: records.map(r => ({ function: r.function, file: r.file, lines: r.lines ?? '', analysis: r.analysisFile })),
+  notAnalyzed: dropped.map(c => `${c.name} (${c.file})`),
+  skippedForDeadline,
   trustBoundaries: synthesis?.trustBoundaries ?? [],
   fragilityClusters: synthesis?.fragilityClusters ?? [],
-  unenforcedAssumptions: unestablished,
+  unenforcedAssumptions,
+  openQuestions,
   unresolved: synthesis?.unresolved ?? [],
 }

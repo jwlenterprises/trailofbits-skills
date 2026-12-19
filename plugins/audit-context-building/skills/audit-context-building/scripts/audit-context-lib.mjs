@@ -18,10 +18,125 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const SKILL_ROOT = resolve(HERE, "..");
 export const RESOURCES_DIR = join(SKILL_ROOT, "resources");
 
-export const DEFAULT_LIMIT = 20;
-export const MAX_LIMIT = 40;
+export const DEFAULT_LIMIT = 40;
+export const MAX_LIMIT = 80;
 export const DEFAULT_MAX_FUNCTION_FILES = 190;
+export const DEFAULT_MAX_FILE_BYTES = 1_800_000;
+export const DEFAULT_WRAPUP_RESERVE_MS = 45 * 60 * 1000;
+export const DEFAULT_WRAPUP_FRACTION = 0.75;
 const MIN_PROSE_BYTES = 120;
+
+export const THINKING_LADDER = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+/**
+ * Step subagent reasoning effort down one notch for per-function analysis (ACC-1297),
+ * honoring the model's supported thinking levels when known:
+ *   max / xhigh -> high (or highest supported non-off level below current)
+ *   high        -> medium (or low)
+ *   medium      -> low
+ *   low / minimal / off -> unchanged
+ */
+export function stepDownEffort(level, supportedLevels = null) {
+  if (typeof level !== "string" || level.trim() === "") return level;
+  const normalized = level.trim().toLowerCase() === "none" ? "off" : level.trim().toLowerCase();
+  const idx = THINKING_LADDER.indexOf(normalized);
+  if (idx <= 2) return normalized; // off, minimal, low stay as-is
+
+  const supported =
+    supportedLevels === null || supportedLevels === undefined
+      ? null
+      : new Set(
+          [...supportedLevels]
+            .map((v) => (typeof v === "string" ? v.trim().toLowerCase() : ""))
+            .map((v) => (v === "none" ? "off" : v))
+            .filter((v) => THINKING_LADDER.includes(v)),
+        );
+
+  const preferredOrder =
+    normalized === "max" || normalized === "xhigh"
+      ? ["high", "medium", "low", "minimal"]
+      : normalized === "high"
+        ? ["medium", "low", "minimal"]
+        : ["low", "minimal"];
+
+  for (const candidate of preferredOrder) {
+    if (THINKING_LADDER.indexOf(candidate) >= idx) continue;
+    if (supported === null || supported.has(candidate)) return candidate;
+  }
+  return normalized;
+}
+
+function parsePositiveInt(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return Math.floor(raw);
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const n = Number.parseInt(raw.trim(), 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+/**
+ * Inspect run deadline env (`ACCRUED_RUN_DEADLINE_MS`, optional `ACCRUED_RUN_TIMEOUT_MS`)
+ * so workflows stop launching new function analyses with enough reserve for synthesis and
+ * deterministic finalization.
+ */
+export function getDeadlineState(options = {}) {
+  const now = typeof options.now === "number" ? options.now : Date.now();
+  const deadlineMs =
+    parsePositiveInt(options.deadlineMs) ??
+    parsePositiveInt(process.env.ACCRUED_RUN_DEADLINE_MS);
+  const timeoutMs =
+    parsePositiveInt(options.timeoutMs) ??
+    parsePositiveInt(process.env.ACCRUED_RUN_TIMEOUT_MS);
+  const reserveMs =
+    parsePositiveInt(options.reserveMs) ?? DEFAULT_WRAPUP_RESERVE_MS;
+  const maxFraction =
+    typeof options.maxFraction === "number" &&
+    options.maxFraction > 0 &&
+    options.maxFraction < 1
+      ? options.maxFraction
+      : DEFAULT_WRAPUP_FRACTION;
+
+  if (deadlineMs === null) {
+    return {
+      hasDeadline: false,
+      deadlineMs: null,
+      timeoutMs,
+      remainingMs: null,
+      reserveMs,
+      shouldWrapUp: false,
+      reason: null,
+    };
+  }
+
+  const remainingMs = Math.max(0, deadlineMs - now);
+  const effectiveReserveMs =
+    timeoutMs !== null
+      ? Math.min(reserveMs, Math.floor(timeoutMs * (1 - maxFraction)))
+      : reserveMs;
+  const shouldWrapUp = remainingMs <= effectiveReserveMs;
+  const reason = shouldWrapUp
+    ? `remaining run time (${Math.ceil(remainingMs / 60_000)}m) reached wrap-up reserve (${Math.ceil(effectiveReserveMs / 60_000)}m); moving to synthesis and finalization`
+    : null;
+
+  return {
+    hasDeadline: true,
+    deadlineMs,
+    timeoutMs,
+    remainingMs,
+    reserveMs: effectiveReserveMs,
+    shouldWrapUp,
+    reason,
+  };
+}
 
 export const PURE_CONTEXT = `This is context building, not vulnerability hunting. Describe structure, invariants, and
 assumptions. Do not name vulnerabilities, propose fixes, write exploits, or assign severity. An unenforced
@@ -88,7 +203,7 @@ export const ORIENTATION_SCHEMA = {
     candidates: {
       type: "array",
       description:
-        "Functions worth per-function depth, most important first (at most 40).",
+        "Production and security-critical functions worth per-function depth, most important first (at most 80).",
       items: {
         type: "object",
         required: ["name", "file", "why"],
@@ -804,6 +919,190 @@ export function renderFindingsMarkdown(packet) {
   return `${lines.join("\n")}`;
 }
 
+function partPath(basePath, partIndex) {
+  if (partIndex === 1) return basePath;
+  const ext = basePath.endsWith(".md") ? ".md" : "";
+  const stem = ext ? basePath.slice(0, -ext.length) : basePath;
+  return `${stem}-part-${partIndex}${ext}`;
+}
+
+async function removeStaleParts(basePath) {
+  const dir = dirname(basePath);
+  const ext = basePath.endsWith(".md") ? ".md" : "";
+  const baseName = basePath.slice(dir.length + 1);
+  const stem = ext ? baseName.slice(0, -ext.length) : baseName;
+  const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedExt = ext.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const partRe = new RegExp(`^${escaped}-part-\\d+${escapedExt}$`);
+  let entries;
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (partRe.test(name)) {
+      await rm(join(dir, name), { force: true });
+    }
+  }
+}
+
+function splitMarkdownIntoChunks(markdown, maxBytes) {
+  if (Buffer.byteLength(markdown, "utf8") <= maxBytes) {
+    return [markdown];
+  }
+  const headingLine = markdown.split("\n", 1)[0] ?? "";
+  const contHeading = headingLine.startsWith("#") ? headingLine : "# Continued";
+  const blocks = markdown.split(/\n\n+/);
+  const chunks = [];
+  let current = "";
+
+  const pushChunk = (text) => {
+    const trimmed = text.trimEnd();
+    if (trimmed.length > 0) chunks.push(`${trimmed}\n`);
+  };
+
+  for (const block of blocks) {
+    const prefix = chunks.length === 0 ? "" : `${contHeading} (Part ${chunks.length + 1})\n\n`;
+    const candidate = current ? `${current}\n\n${block}` : `${prefix}${block}`;
+    if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      pushChunk(current);
+      current = "";
+    }
+    const nextPrefix = chunks.length === 0 ? "" : `${contHeading} (Part ${chunks.length + 1})\n\n`;
+    const single = `${nextPrefix}${block}`;
+    if (Buffer.byteLength(single, "utf8") <= maxBytes) {
+      current = single;
+      continue;
+    }
+    // Fall back to line-level splitting for very large single blocks (e.g. dense bullet lists)
+    const lines = block.split("\n");
+    for (const line of lines) {
+      const pfx = chunks.length === 0 ? "" : `${contHeading} (Part ${chunks.length + 1})\n\n`;
+      const next = current ? `${current}\n${line}` : `${pfx}${line}`;
+      if (Buffer.byteLength(next, "utf8") <= maxBytes) {
+        current = next;
+      } else {
+        if (current) pushChunk(current);
+        const linePfx = chunks.length === 0 ? "" : `${contHeading} (Part ${chunks.length + 1})\n\n`;
+        current = `${linePfx}${line}`;
+      }
+    }
+  }
+  if (current) pushChunk(current);
+  return chunks;
+}
+
+/**
+ * Write Markdown atomically, splitting cleanly on paragraph/entry boundaries into
+ * `<stem>.md`, `<stem>-part-2.md`, ... whenever content exceeds `maxBytes` (default 1.8 MB,
+ * safely under the API's 2 MB per-file harvest limit).
+ */
+export async function writeChunkedMarkdown(
+  filePath,
+  markdown,
+  { maxBytes = DEFAULT_MAX_FILE_BYTES } = {},
+) {
+  await mkdir(dirname(filePath), { recursive: true });
+  await removeStaleParts(filePath);
+  const chunks = splitMarkdownIntoChunks(markdown, maxBytes);
+  const written = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const dest = partPath(filePath, i + 1);
+    await writeAtomic(dest, chunks[i]);
+    written.push(dest);
+  }
+  return written;
+}
+
+/** Split an existing Markdown file in place if it exceeds `maxBytes`. */
+export async function splitMarkdownFile(
+  cwd,
+  relOrAbsPath,
+  { maxBytes = DEFAULT_MAX_FILE_BYTES } = {},
+) {
+  const abs = safeInsideCwd(cwd, relOrAbsPath, "markdownFile");
+  let content;
+  try {
+    content = await readFile(abs, "utf8");
+  } catch {
+    return { split: false, files: [] };
+  }
+  if (Buffer.byteLength(content, "utf8") <= maxBytes) {
+    return { split: false, files: [relative(resolve(cwd), abs)] };
+  }
+  const written = await writeChunkedMarkdown(abs, content, { maxBytes });
+  const base = resolve(cwd);
+  return { split: true, files: written.map((p) => relative(base, p)) };
+}
+
+/**
+ * Deterministic finalization: merge >maxFiles function docs, split any oversized DOSSIER.md or
+ * function docs at maxBytes (1.8 MB), and optionally write chunked findings.md.
+ */
+export async function finalizeAuditOutputs(
+  cwd,
+  outDir,
+  stateDir,
+  {
+    maxFiles = DEFAULT_MAX_FUNCTION_FILES,
+    maxBytes = DEFAULT_MAX_FILE_BYTES,
+    findingsOut = null,
+  } = {},
+) {
+  const packet = await buildSynthesisPacket(stateDir);
+  const merged = await mergeFunctionFiles(cwd, outDir, {
+    maxFiles,
+    records: packet.records,
+  });
+
+  const absOut = safeInsideCwd(cwd, outDir, "outDir");
+  const dossierSplit = await splitMarkdownFile(cwd, join(absOut, "DOSSIER.md"), { maxBytes });
+
+  const fnDir = join(absOut, "functions");
+  const splitFunctionFiles = [];
+  let fnEntries = [];
+  try {
+    fnEntries = (await readdir(fnDir)).filter((f) => f.endsWith(".md")).sort();
+  } catch {
+    fnEntries = [];
+  }
+  for (const name of fnEntries) {
+    const res = await splitMarkdownFile(cwd, join(fnDir, name), { maxBytes });
+    if (res.split) splitFunctionFiles.push(...res.files);
+  }
+  let finalFnCount = merged.afterCount;
+  try {
+    finalFnCount = (await readdir(fnDir)).filter((f) => f.endsWith(".md")).length;
+  } catch {
+    // ignore
+  }
+
+  let findingsFiles = [];
+  if (isNonEmptyStr(findingsOut)) {
+    const dest = safeInsideCwd(cwd, findingsOut, "findingsOut");
+    const written = await writeChunkedMarkdown(dest, renderFindingsMarkdown(packet), { maxBytes });
+    const base = resolve(cwd);
+    findingsFiles = written.map((p) => relative(base, p));
+  }
+
+  return {
+    packet,
+    functions: {
+      ...merged,
+      afterCount: finalFnCount,
+      splitFiles: splitFunctionFiles,
+    },
+    dossierFiles: dossierSplit.files,
+    findingsWritten: findingsFiles[0] ?? null,
+    findingsFiles,
+  };
+}
+
 /** Extract a JSON object from assistant prose (fallback if a model fails to invoke a submit tool). */
 export function extractJsonObject(text) {
   if (!isNonEmptyStr(text)) return null;
@@ -864,8 +1163,15 @@ A caller's correctness usually rests on something a callee establishes. Read eve
 available — internal or external — and walk every path through it, not only the happy path. A precondition
 established on three paths out of four is an assumption, not an invariant.
 
-When source is not available, treat the callee as adversarial. Record what is sent to it, what is assumed
-about it, and the outcomes not excluded.
+When source is not available, distinguish two cases:
+- **External system / service / org boundaries** (remote APIs, auth/IAM providers, sandboxes, databases, RPCs,
+  storage backends, subprocesses, untrusted external contracts or plugins): treat the callee as adversarial.
+  Record what is sent to it, what is assumed about it, and the outcomes not excluded (failure, hostile return,
+  unexpected state change, re-entry).
+- **Standard pinned third-party libraries, frameworks, and stdlib** whose source is absent in an offline
+  environment (e.g., HTTP clients, web frameworks, validation libraries, language stdlib): do NOT emit
+  boilerplate open questions for routine library behavior. Record a black-box open question only when a
+  specific security-critical flag, parser/serialization quirk, or non-obvious default is genuinely in doubt.
 
 For every assumption, name where it is established. When nothing establishes it, write "nothing found" —
 never write "Not assessed", "TODO", or vague hedges.
@@ -883,16 +1189,22 @@ ${analysisFormat}`;
 export function buildOrientPrompt({ root = ".", focus = null, maxCandidates = MAX_LIMIT }) {
   const scopeLine = focus
     ? `Restrict the scan to ${focus} and anything it calls.`
-    : "Cover the whole codebase.";
+    : "Map the repository in one unified pass.";
   return `Map the codebase at ${root} well enough to decide where depth is warranted. ${scopeLine}
 
 Read broadly and shallowly. Identify the modules and what each is for, the entrypoints reachable from outside
 and by whom, the actors and how much each is trusted, and the state that outlives a single call.
 
-Then rank the functions that warrant per-function analysis. Rank by how much of the system's correctness rests
-on them: functions that validate untrusted input, enforce a bound or a permission, mutate shared state, or sit
-on a path between an untrusted actor and that state. Skip getters, setters, and pass-throughs. Order the list
-most important first. Return at most ${maxCandidates} candidates.
+Then rank the **production runtime and security-critical** functions that warrant per-function analysis.
+Rank by how much of the system's security and correctness rests on them: functions that handle untrusted
+input, enforce authentication/authorization or tenant isolation, construct queries/commands/paths, drive
+sandboxes or code execution, cross outbound trust boundaries, handle cryptography/secrets, or mutate
+persistent/shared state.
+
+Skip getters, setters, pass-throughs, and boilerplate. **Summarize** CI workflows, eval harnesses, test suites,
+and developer/operator scripts in \`modules\` rather than spending per-function candidate slots on them unless
+\`focus\` explicitly targets them. Order the list most important first. Return at most ${maxCandidates} candidates
+for this single bounded run — do not split the repository into many separate workflow slices.
 
 ${PURE_CONTEXT}`;
 }
@@ -916,7 +1228,9 @@ Follow every call this function makes. When the callee's source is available, re
 'propagates' what the caller depends on the callee to establish. If a precondition the caller relies on is
 only established inside a callee, or only on some of the callee's paths, that belongs in 'assumptions' with
 'establishedBy' naming exactly where. If nothing establishes it, write "nothing found". When source is not
-available, treat the callee as adversarial and record what is assumed about it.
+available: treat external system/service/sandbox/DB boundaries as adversarial and record what is assumed about
+them, but do NOT emit routine boilerplate open questions for standard pinned libraries/frameworks/stdlib unless
+a specific security-critical flag, parser quirk, or non-obvious default is actually in doubt.
 
 Cite line numbers for every claim. Where you cannot, do not assert it — put it in openQuestions as
 "unclear; need to inspect X". Never write "Not assessed" or fabricate boilerplate across functions.
@@ -924,24 +1238,51 @@ Cite line numbers for every claim. Where you cannot, do not assert it — put it
 ${PURE_CONTEXT}`;
 }
 
-export function buildSynthesizePrompt({ root = ".", outDir = "audit-context", packet }) {
+function compactRecordForSynthesis(r, compact) {
+  if (!compact) return r;
+  return {
+    function: r.function,
+    file: r.file,
+    ...(r.lines ? { lines: r.lines } : {}),
+    analysisFile: r.analysisFile,
+    invariants: r.invariants,
+    assumptions: r.assumptions,
+    calls: r.calls,
+    ...(r.sharedState?.length ? { sharedState: r.sharedState } : {}),
+    openQuestions: r.openQuestions,
+  };
+}
+
+export function buildSynthesizePrompt({
+  root = ".",
+  outDir = "audit-context",
+  packet,
+  skippedForDeadline = [],
+}) {
+  const compact = (packet.records?.length ?? 0) > 40;
+  const recordsForPrompt = (packet.records ?? []).map((r) => compactRecordForSynthesis(r, compact));
   const unestablishedLines = packet.unenforcedAssumptions.map(
     (a) => `${a.function} (${a.file}${a.lines ? ` ${a.lines}` : ""}): ${a.claim}`,
   );
+  const deadlineNote =
+    skippedForDeadline.length > 0
+      ? `\n\nNote: ${skippedForDeadline.length} lower-priority candidate(s) were skipped to stay within the run's wrap-up deadline (${skippedForDeadline.slice(0, 15).join(", ")}${skippedForDeadline.length > 15 ? ", ..." : ""}). Record this coverage boundary honestly in the dossier.`
+      : "";
   return `Build the system model for ${root} from the per-function records below. Write it to ${outDir}/DOSSIER.md
 and return the structured summary.
 
 Orientation:
 ${JSON.stringify(packet.orientation)}
 
-Per-function records:
-${JSON.stringify(packet.records)}
+Per-function records (${recordsForPrompt.length}):
+${JSON.stringify(recordsForPrompt)}
 
 The per-function prose is on disk under ${outDir}/functions/ — read any of it you need.
 
 The dossier covers: how each piece of state is read and written across functions and what invariant that
 implies; the end-to-end flows and how state moves through them; which actor can reach which entrypoint and
-what that reaches in turn; and where complexity concentrates.
+what that reaches in turn; and where complexity concentrates. Organize by subsystem and cross-module trust
+boundary so the full system model stays coherent even across large repositories.${deadlineNote}
 
 Derive the cross-function invariants — the ones no single record could state because they only hold across
 functions. Where two records disagree, say so and cite both rather than picking one. Carry every open

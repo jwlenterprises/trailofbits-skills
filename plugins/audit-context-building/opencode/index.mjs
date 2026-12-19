@@ -15,14 +15,15 @@ import {
   buildSynthesisPacket,
   buildSynthesizePrompt,
   DEFAULT_LIMIT,
+  DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_FUNCTION_FILES,
   defaultStateDir,
   extractJsonObject,
+  finalizeAuditOutputs,
+  getDeadlineState,
   MAX_LIMIT,
-  mergeFunctionFiles,
   ORIENTATION_SCHEMA,
   RECORD_SCHEMA,
-  renderFindingsMarkdown,
   safeInsideCwd,
   saveOrientation,
   saveRecord,
@@ -31,11 +32,10 @@ import {
   validateOrientation,
   validateRecord,
   validateSynthesis,
-  writeAtomic,
 } from "../skills/audit-context-building/scripts/audit-context-lib.mjs";
 
-const DEFAULT_CONCURRENCY = 3;
-const MAX_CONCURRENCY = 4;
+const DEFAULT_CONCURRENCY = 4;
+const MAX_CONCURRENCY = 6;
 const AGENT_ID = "function-analyzer";
 
 function extractLastAssistantText(messages) {
@@ -205,8 +205,17 @@ ${JSON.stringify(ORIENTATION_SCHEMA)}`;
           };
 
           const failures = [];
+          const skippedForDeadline = [];
+          let deadlineWrapReason = null;
           let done = 0;
           await mapConcurrent(selected, concurrency, async (candidate, index) => {
+            if (toolCtx?.signal?.aborted) return;
+            const dl = getDeadlineState();
+            if (dl.shouldWrapUp) {
+              deadlineWrapReason ??= dl.reason;
+              skippedForDeadline.push(`${candidate.name} (${candidate.file})`);
+              return;
+            }
             const analysisFile = `${outDir}/functions/${String(index + 1).padStart(2, "0")}-${slug(candidate.name)}.md`;
             const analyzePrompt = `${buildAnalyzePrompt({
               candidate,
@@ -235,7 +244,7 @@ ${JSON.stringify(RECORD_SCHEMA)}`;
               });
             }
             await toolCtx?.progress?.({
-              status: `Analyzed ${done}/${selected.length} (${failures.length} failed)`,
+              status: `Analyzed ${done}/${selected.length} (${failures.length} failed${skippedForDeadline.length ? `, ${skippedForDeadline.length} skipped for deadline` : ""})`,
             });
           });
 
@@ -243,7 +252,13 @@ ${JSON.stringify(RECORD_SCHEMA)}`;
           if (packet.analyzedCount === 0) {
             return {
               content: JSON.stringify(
-                { error: "Every function analysis failed.", root, failures },
+                {
+                  error: "Every function analysis failed.",
+                  root,
+                  failures,
+                  skippedForDeadline,
+                  deadlineWrapReason,
+                },
                 null,
                 2,
               ),
@@ -251,7 +266,7 @@ ${JSON.stringify(RECORD_SCHEMA)}`;
           }
 
           await toolCtx?.progress?.({ status: `Synthesizing ${outDir}/DOSSIER.md` });
-          const synthPrompt = `${buildSynthesizePrompt({ root, outDir, packet })}
+          const synthPrompt = `${buildSynthesizePrompt({ root, outDir, packet, skippedForDeadline })}
 
 After writing ${outDir}/DOSSIER.md, reply with ONLY a JSON object matching this JSON Schema:
 ${JSON.stringify(SYNTHESIS_SCHEMA)}`;
@@ -263,17 +278,11 @@ ${JSON.stringify(SYNTHESIS_SCHEMA)}`;
             signal: toolCtx?.signal,
           });
 
-          const merged = await mergeFunctionFiles(cwd, outDir, {
+          const finalized = await finalizeAuditOutputs(cwd, outDir, stateDir, {
             maxFiles: DEFAULT_MAX_FUNCTION_FILES,
-            records: packet.records,
+            maxBytes: DEFAULT_MAX_FILE_BYTES,
+            findingsOut,
           });
-
-          let findingsWritten = null;
-          if (findingsOut) {
-            const dest = safeInsideCwd(cwd, findingsOut, "findingsOut");
-            await writeAtomic(dest, renderFindingsMarkdown(packet));
-            findingsWritten = findingsOut;
-          }
 
           const synthesis = synthRes.data ?? {};
           return {
@@ -282,11 +291,15 @@ ${JSON.stringify(SYNTHESIS_SCHEMA)}`;
                 root,
                 focus,
                 dossier: synthesis.dossierFile ?? `${outDir}/DOSSIER.md`,
+                dossierFiles: finalized.dossierFiles,
                 synthesisError: synthRes.error ?? null,
-                findingsWritten,
-                functionsMerged: merged.merged,
-                functionFileCount: merged.afterCount,
-                analyzed: packet.records.map((r) => ({
+                findingsWritten: finalized.findingsWritten,
+                findingsFiles: finalized.findingsFiles,
+                functionsMerged: finalized.functions.merged,
+                functionFileCount: finalized.functions.afterCount,
+                deadlineWrapReason,
+                skippedForDeadline,
+                analyzed: finalized.packet.records.map((r) => ({
                   function: r.function,
                   file: r.file,
                   analysis: r.analysisFile,
@@ -295,8 +308,8 @@ ${JSON.stringify(SYNTHESIS_SCHEMA)}`;
                 notAnalyzed: dropped.map((c) => `${c.name} (${c.file})`),
                 trustBoundaries: synthesis.trustBoundaries ?? [],
                 fragilityClusters: synthesis.fragilityClusters ?? [],
-                unenforcedAssumptions: packet.unenforcedAssumptions,
-                openQuestions: packet.openQuestions,
+                unenforcedAssumptions: finalized.packet.unenforcedAssumptions,
+                openQuestions: finalized.packet.openQuestions,
                 unresolved: synthesis.unresolved ?? [],
               },
               null,
