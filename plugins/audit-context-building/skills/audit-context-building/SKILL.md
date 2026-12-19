@@ -24,7 +24,10 @@ Not worth the tokens on code you already understand.
 
 ## Do not analyze in this context
 
-The analysis is long, and this context needs to survive to use it. Dispatch it:
+The analysis is long, and this context needs to survive to use it. Dispatch it using the mechanism your
+runtime provides:
+
+### Claude Code (Workflow tool available)
 
 - **A codebase, or more than one function** — run `/audit-context-building:audit-context <path>`. It orients,
   analyzes each function in its own subagent, and writes `audit-context/DOSSIER.md` plus one file per
@@ -32,11 +35,42 @@ The analysis is long, and this context needs to survive to use it. Dispatch it:
 - **A single function** — dispatch the `audit-context-building:function-analyzer` agent at it. It writes its
   prose to disk and returns a record.
 
+### Pi and OpenCode (`audit_context` / `analyze_function` tools available)
+
+- **A codebase, module, or multiple functions** — call `audit_context` with `{ path, outDir, focus, findingsOut, limit }`.
+  Pass the output directory requested by the caller (e.g. `security-review/audit-context` and
+  `findingsOut: "security-review/findings.md"`). For a large repository, scope deliberate slices with `focus`
+  so every critical area is covered without exceeding the run's time budget.
+- **A single function** — call `analyze_function` with `{ functionName, file, outDir, analysisFile }`.
+
+Both tools run isolated child sessions, validate every function record and its prose file on disk, collect
+every `nothing found` assumption verbatim, merge `functions/` past 190 files, and return only compact JSON.
+
+### Codex (native subagents + `audit-context` MCP tools or helper script)
+
+When neither Claude Code's `Workflow` tool nor `audit_context` is available, run the same three phases with
+parallel subagents (`function_analyzer` agent role when installed) and the bundled validator/aggregator
+(`audit_context_save_orientation`, `audit_context_save_record`, `audit_context_synthesis_packet`,
+`audit_context_finalize` MCP tools, or `node scripts/audit-context-helper.mjs`):
+
+1. **Orient** — map modules, entrypoints, actors, persistent state, and rank the highest-leverage functions
+   (skip getters, setters, and pass-throughs). Persist the orientation with `audit_context_save_orientation`.
+2. **Analyze in parallel subagents** — dispatch `function_analyzer` subagents (one function or small cohesive
+   group per subagent). Each subagent writes thorough prose to `<outDir>/functions/` following
+   [ANALYSIS_FORMAT.md](resources/ANALYSIS_FORMAT.md), validates and saves its compact `RECORD_SCHEMA` JSON
+   with `audit_context_save_record`, and returns ONLY the compact record — never prose. Never replace manual
+   analysis with AST-scraping scripts or `"Not assessed"` placeholders; `audit_context_save_record` rejects them.
+3. **Synthesize and finalize** — call `audit_context_synthesis_packet` to retrieve the compact records,
+   verbatim unenforced assumptions (`nothing found`), and open questions. Write `<outDir>/DOSSIER.md` covering
+   state invariants, end-to-end flows, trust boundaries, fragility clusters, and every unenforced assumption
+   and open question. Finish with `audit_context_finalize` (merges >190 files into one file per source file
+   and writes `findings.md` when requested).
+
 Then work from what comes back: the index, the unenforced assumptions, the open questions. Read a function's
 file when you need its detail.
 
-The workflow is what enforces this, not this text: a subagent bound to a return schema cannot return prose.
-Treat this section as routing, and route.
+The workflow and record validator are what enforce this, not prose alone: a subagent bound to a return schema
+cannot flood the main context with prose. Treat this section as routing, and route.
 
 ## What comes back, and how to read it
 
