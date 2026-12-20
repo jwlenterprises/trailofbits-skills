@@ -13,7 +13,6 @@
 // archives and uploads every subagent transcript alongside the parent session.
 // Zero third-party imports: Node 24 built-ins + ../skills/audit-context-building/scripts/audit-context-lib.mjs.
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -44,9 +43,14 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CHILD_EXTENSION = join(HERE, "child-structured-output.ts");
+const SUBMIT_TOOL_BY_PHASE = {
+  orient: "submit_orientation",
+  analyze: "submit_record",
+  synthesize: "submit_synthesis",
+} as const;
 
-const DEFAULT_CONCURRENCY = 4;
-const MAX_CONCURRENCY = 6;
+const DEFAULT_CONCURRENCY = 2;
+const MAX_CONCURRENCY = 4;
 const CHILD_KILL_GRACE_MS = 3_000;
 const ORIENT_TIMEOUT_MS = 15 * 60 * 1000;
 const ANALYZE_TIMEOUT_MS = 10 * 60 * 1000;
@@ -288,6 +292,7 @@ async function runPiChild(opts: ChildRunOptions): Promise<ChildRunResult> {
   let promptFile: string | undefined;
 
   try {
+    const effectiveTools = [...new Set([...opts.tools, SUBMIT_TOOL_BY_PHASE[opts.phase]])];
     const args: string[] = [
       "--mode",
       "json",
@@ -295,6 +300,7 @@ async function runPiChild(opts: ChildRunOptions): Promise<ChildRunResult> {
       "--offline",
       "--no-approve",
       "--no-extensions",
+      "--no-mcp",
       "--no-skills",
       "--no-prompt-templates",
       "--no-themes",
@@ -302,7 +308,7 @@ async function runPiChild(opts: ChildRunOptions): Promise<ChildRunResult> {
       "--extension",
       CHILD_EXTENSION,
       "--tools",
-      opts.tools.join(","),
+      effectiveTools.join(","),
     ];
 
     const accruedExt = process.env["ACCRUED_PI_EXTENSION"];
@@ -322,8 +328,7 @@ async function runPiChild(opts: ChildRunOptions): Promise<ChildRunResult> {
     if (baseSessionDir) {
       const subDir = join(baseSessionDir, "subagents");
       await mkdir(subDir, { recursive: true });
-      const childSessionId = `${opts.phase}-${slug(opts.label).slice(0, 28)}-${randomUUID().slice(0, 8)}`;
-      args.push("--session-dir", subDir, "--session-id", childSessionId);
+      args.push("--session-dir", subDir);
     } else {
       args.push("--no-session");
     }
@@ -712,7 +717,7 @@ After writing ${analysisFile}, call the \`submit_record\` tool with the compact 
           prompt: analyzePrompt,
           systemPrompt,
           thinkingLevel: analyzeThinking,
-          tools: ["read", "write", "grep", "find", "ls"],
+          tools: ["read", "write", "edit", "grep", "find", "ls"],
           cwd,
           stateDir,
           ctx,
@@ -781,7 +786,7 @@ After writing ${outDir}/DOSSIER.md, call the \`submit_synthesis\` tool with the 
         label: "dossier",
         prompt: synthPrompt,
         thinkingLevel: ctx.thinkingLevel,
-        tools: ["read", "write", "grep", "find", "ls"],
+        tools: ["read", "write", "edit", "grep", "find", "ls"],
         cwd,
         stateDir,
         ctx,
@@ -903,7 +908,7 @@ After writing ${analysisFile}, call the \`submit_record\` tool with the compact 
         prompt: analyzePrompt,
         systemPrompt,
         thinkingLevel: analyzeThinking,
-        tools: ["read", "write", "grep", "find", "ls"],
+        tools: ["read", "write", "edit", "grep", "find", "ls"],
         cwd,
         stateDir,
         ctx,

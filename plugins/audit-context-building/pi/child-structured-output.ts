@@ -73,7 +73,12 @@ export default function auditContextChildExtension(pi: PiExtensionAPI): void {
           await writeAtomic(outFile, `${JSON.stringify(params, null, 2)}\n`);
         }
         return {
-          content: [{ type: "text", text: "Orientation accepted." }],
+          content: [
+            {
+              type: "text",
+              text: "Orientation accepted. Do not call any more tools; reply briefly with 'Done.'",
+            },
+          ],
           details: { ok: true, data: params },
           terminate: true,
         };
@@ -112,7 +117,12 @@ export default function auditContextChildExtension(pi: PiExtensionAPI): void {
           await writeAtomic(outFile, `${JSON.stringify(params, null, 2)}\n`);
         }
         return {
-          content: [{ type: "text", text: "Synthesis accepted." }],
+          content: [
+            {
+              type: "text",
+              text: "Synthesis accepted. Do not call any more tools; reply briefly with 'Done.'",
+            },
+          ],
           details: { ok: true, data: params },
           terminate: true,
         };
@@ -151,7 +161,12 @@ export default function auditContextChildExtension(pi: PiExtensionAPI): void {
         await writeAtomic(outFile, `${JSON.stringify(params, null, 2)}\n`);
       }
       return {
-        content: [{ type: "text", text: "Function record accepted." }],
+        content: [
+          {
+            type: "text",
+            text: "Function record accepted. Do not call any more tools; reply briefly with 'Done.'",
+          },
+        ],
         details: { ok: true, data: params },
         terminate: true,
       };
