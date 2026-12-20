@@ -489,12 +489,11 @@ const cwd = process.env.AUDIT_CONTEXT_CWD;
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(invokedLog)}, JSON.stringify({ phase, args }) + "\\n");
 
-// Persist a fake subagent session file when --session-dir is passed
+// Persist a fake subagent session file when --session-dir is passed (without --session-id)
 const sIdx = args.indexOf("--session-dir");
-const idIdx = args.indexOf("--session-id");
-if (sIdx !== -1 && idIdx !== -1) {
+if (sIdx !== -1) {
   mkdirSync(args[sIdx + 1], { recursive: true });
-  writeFileSync(join(args[sIdx + 1], args[idIdx + 1] + ".jsonl"), '{"type":"session"}\\n');
+  writeFileSync(join(args[sIdx + 1], phase + "-" + Math.random().toString(36).slice(2) + ".jsonl"), '{"type":"session"}\\n');
 }
 
 if (phase === "orient") {
@@ -627,10 +626,24 @@ process.stdout.write(JSON.stringify({
         .split("\n")
         .map((l) => JSON.parse(l));
       assert.equal(invs.length, 4);
+      const expectedSubmitTool = {
+        orient: "submit_orientation",
+        analyze: "submit_record",
+        synthesize: "submit_synthesis",
+      };
       for (const inv of invs) {
         assert.ok(inv.args.includes(fakeAccruedExt));
         assert.ok(inv.args.includes("--effort-field=reasoning.effort"));
         assert.ok(inv.args.includes("amazon-bedrock/us.amazon.ergo-1.0"));
+        assert.ok(inv.args.includes("--no-mcp"));
+        assert.ok(!inv.args.includes("--session-id"), "should not pass --session-id for fresh subagent sessions");
+        const toolsIdx = inv.args.indexOf("--tools");
+        assert.ok(toolsIdx !== -1);
+        const toolList = inv.args[toolsIdx + 1].split(",");
+        assert.ok(
+          toolList.includes(expectedSubmitTool[inv.phase]),
+          `phase ${inv.phase} --tools (${toolList.join(",")}) must allow ${expectedSubmitTool[inv.phase]}`,
+        );
         const tIdx = inv.args.indexOf("--thinking");
         assert.ok(tIdx !== -1);
         const expectedThinking = inv.phase === "analyze" ? "high" : "max";
