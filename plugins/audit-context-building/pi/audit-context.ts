@@ -346,8 +346,8 @@ async function runPiChild(opts: ChildRunOptions): Promise<ChildRunResult> {
       args.push("--append-system-prompt", promptFile);
     }
 
-    args.push("--", opts.prompt);
-
+    // Deliver the prompt on piped stdin rather than CLI argv so large synthesis prompts
+    // (70–80+ function records, >128 KiB) never overflow Linux MAX_ARG_STRLEN (`spawn E2BIG`) (ACC-1306).
     const invocation = resolvePiInvocation(args);
     const messages: Record<string, unknown>[] = [];
     let stderr = "";
@@ -355,17 +355,29 @@ async function runPiChild(opts: ChildRunOptions): Promise<ChildRunResult> {
 
     const outcome = await new Promise<{ code: number | null; signal: string | null; timedOut: boolean }>(
       (resolveExit) => {
-        const child = spawn(invocation.command, invocation.args, {
-          cwd: opts.cwd,
-          env: {
-            ...process.env,
-            AUDIT_CONTEXT_PHASE: opts.phase,
-            AUDIT_CONTEXT_OUT_FILE: outFile,
-            AUDIT_CONTEXT_CWD: opts.cwd,
-          },
-          stdio: ["ignore", "pipe", "pipe"],
-          detached: process.platform !== "win32",
+        let child: ReturnType<typeof spawn>;
+        try {
+          child = spawn(invocation.command, invocation.args, {
+            cwd: opts.cwd,
+            env: {
+              ...process.env,
+              AUDIT_CONTEXT_PHASE: opts.phase,
+              AUDIT_CONTEXT_OUT_FILE: outFile,
+              AUDIT_CONTEXT_CWD: opts.cwd,
+            },
+            stdio: ["pipe", "pipe", "pipe"],
+            detached: process.platform !== "win32",
+          });
+        } catch (err) {
+          lastErrorMessage = err instanceof Error ? err.message : String(err);
+          resolveExit({ code: 1, signal: null, timedOut: false });
+          return;
+        }
+
+        child.stdin?.on("error", () => {
+          // Ignore EPIPE if the child exits before finishing reading stdin.
         });
+        child.stdin?.end(opts.prompt, "utf8");
 
         let buffer = "";
         let timedOut = false;

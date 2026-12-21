@@ -143,6 +143,43 @@ describe("audit-context-lib", () => {
     const badErrors = await validateRecord(badRecord, { cwd: workDir });
     assert.ok(badErrors.some((e) => e.includes("Not assessed")));
 
+    // Reject whole-field / explicit placeholder shortcuts ("TBD", "[TODO]")
+    const tbdErrors = await validateRecord(
+      { ...goodRecord, assumptions: [{ claim: "bounds checked", establishedBy: "TBD" }] },
+      { cwd: workDir },
+    );
+    assert.ok(tbdErrors.some((e) => e.includes("placeholder text")));
+    const todoMarkerErrors = await validateRecord(
+      { ...goodRecord, invariants: [{ claim: "[TODO] fill later", evidence: "L10" }] },
+      { cwd: workDir },
+    );
+    assert.ok(todoMarkerErrors.some((e) => e.includes("placeholder text")));
+
+    // Accept legitimate security prose mentioning "skipped" or "placeholder" (ACC-1306)
+    const proseWithSkippedPath = "audit-context/functions/02-checkAuth.md";
+    await writeFile(
+      join(workDir, proseWithSkippedPath),
+      `# checkAuth\n\n## Context\nWhen the preview header is set, signature verification is skipped (L18-L29) and a placeholder bearer token is forwarded to the proxy (L34).\n\n## Assumptions\n- Auth check is skipped when running in preview mode (L18-L29).\n`,
+    );
+    const proseWithSkippedRecord = {
+      ...goodRecord,
+      function: "checkAuth",
+      analysisFile: proseWithSkippedPath,
+      invariants: [
+        {
+          claim: "Rejects requests when signature check is not skipped",
+          evidence: "L22-L29 returns 401 before forwarding placeholder credentials",
+        },
+      ],
+      assumptions: [
+        {
+          claim: "Upstream proxy strips the placeholder bearer token before forwarding",
+          establishedBy: "nothing found",
+        },
+      ],
+    };
+    assert.deepEqual(await validateRecord(proseWithSkippedRecord, { cwd: workDir }), []);
+
     // Reject missing prose file
     const missingFileErrors = await validateRecord(
       { ...goodRecord, analysisFile: "audit-context/functions/missing.md" },
@@ -480,14 +517,15 @@ describe("Pi extensions (audit-context.ts & child-structured-output.ts)", () => 
     await writeFile(
       fakePi,
       `#!/usr/bin/env node
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const phase = process.env.AUDIT_CONTEXT_PHASE;
 const outFile = process.env.AUDIT_CONTEXT_OUT_FILE;
 const cwd = process.env.AUDIT_CONTEXT_CWD;
 const args = process.argv.slice(2);
-appendFileSync(${JSON.stringify(invokedLog)}, JSON.stringify({ phase, args }) + "\\n");
+const stdinPrompt = readFileSync(0, "utf8");
+appendFileSync(${JSON.stringify(invokedLog)}, JSON.stringify({ phase, args, stdinBytes: Buffer.byteLength(stdinPrompt, "utf8") }) + "\\n");
 
 // Persist a fake subagent session file when --session-dir is passed (without --session-id)
 const sIdx = args.indexOf("--session-dir");
@@ -499,7 +537,7 @@ if (sIdx !== -1) {
 if (phase === "orient") {
   writeFileSync(outFile, JSON.stringify(${JSON.stringify(SAMPLE_ORIENTATION)}));
 } else if (phase === "analyze") {
-  const prompt = args[args.length - 1];
+  const prompt = stdinPrompt;
   const fnMatch = prompt.match(/Analyze (\\S+) in (\\S+)/);
   const pathMatch = prompt.match(/Write the full prose analysis to (\\S+)\\./);
   const fnName = fnMatch[1];
@@ -636,6 +674,8 @@ process.stdout.write(JSON.stringify({
         assert.ok(inv.args.includes("--effort-field=reasoning.effort"));
         assert.ok(inv.args.includes("amazon-bedrock/us.amazon.ergo-1.0"));
         assert.ok(inv.args.includes("--no-mcp"));
+        assert.ok(!inv.args.includes("--"), "prompt must be delivered via stdin, not argv");
+        assert.ok(inv.stdinBytes > 0, `phase ${inv.phase} must receive prompt on stdin`);
         assert.ok(!inv.args.includes("--session-id"), "should not pass --session-id for fresh subagent sessions");
         const toolsIdx = inv.args.indexOf("--tools");
         assert.ok(toolsIdx !== -1);
@@ -662,6 +702,112 @@ process.stdout.write(JSON.stringify({
       else process.env.ACCRUED_PI_EFFORT_FIELD = prevEffort;
       if (prevAgentDir === undefined) delete process.env.ACCRUED_PI_AGENT_DIR;
       else process.env.ACCRUED_PI_AGENT_DIR = prevAgentDir;
+    }
+  });
+
+  it("delivers >200 KiB synthesis prompts over stdin without overflowing argv (spawn E2BIG) (ACC-1306)", async () => {
+    const fakePi = join(workDir, "fake-pi-large.mjs");
+    const invokedLog = join(workDir, "invocations-large.jsonl");
+    const largePayload = "x".repeat(120_000);
+
+    await writeFile(
+      fakePi,
+      `#!/usr/bin/env node
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+const phase = process.env.AUDIT_CONTEXT_PHASE;
+const outFile = process.env.AUDIT_CONTEXT_OUT_FILE;
+const cwd = process.env.AUDIT_CONTEXT_CWD;
+const args = process.argv.slice(2);
+const stdinPrompt = readFileSync(0, "utf8");
+appendFileSync(${JSON.stringify(invokedLog)}, JSON.stringify({ phase, argsLen: args.join(" ").length, stdinBytes: Buffer.byteLength(stdinPrompt, "utf8") }) + "\\n");
+
+if (phase === "orient") {
+  writeFileSync(outFile, JSON.stringify(${JSON.stringify(SAMPLE_ORIENTATION)}));
+} else if (phase === "analyze") {
+  const fnMatch = stdinPrompt.match(/Analyze (\\S+) in (\\S+)/);
+  const pathMatch = stdinPrompt.match(/Write the full prose analysis to (\\S+)\\./);
+  const fnName = fnMatch[1];
+  const srcFile = fnMatch[2];
+  const analysisFile = pathMatch[1];
+  const abs = join(cwd, analysisFile);
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, ${JSON.stringify(makeProse("PLACEHOLDER", "src/auth.ts"))}.replace("PLACEHOLDER", fnName));
+  writeFileSync(outFile, JSON.stringify({
+    function: fnName,
+    file: srcFile,
+    lines: "L10-L42",
+    analysisFile,
+    invariants: [{ claim: "checked " + ${JSON.stringify(largePayload)}, evidence: "L12" }],
+    assumptions: [{ claim: fnName + " assumes bounded input", establishedBy: "nothing found" }],
+    calls: [],
+    openQuestions: ["unclear; need to inspect caller of " + fnName]
+  }));
+} else if (phase === "synthesize") {
+  const dossierPath = join(cwd, "security-review/audit-context/DOSSIER.md");
+  mkdirSync(dirname(dossierPath), { recursive: true });
+  writeFileSync(dossierPath, "# Dossier\\n\\n" + "System model synthesis with full cross-function invariants and boundaries.\\n".repeat(4));
+  writeFileSync(outFile, JSON.stringify({
+    dossierFile: "security-review/audit-context/DOSSIER.md",
+    trustBoundaries: [],
+    fragilityClusters: [],
+    unresolved: []
+  }));
+}
+
+process.stdout.write(JSON.stringify({
+  type: "message_end",
+  message: {
+    role: "assistant",
+    content: [{ type: "text", text: "done" }],
+    usage: { input: 50, output: 20, reasoning: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 70 }
+  }
+}) + "\\n");
+`,
+    );
+    await chmod(fakePi, 0o755);
+
+    const prevCli = process.env.ACCRUED_PI_CLI;
+    process.env.ACCRUED_PI_CLI = fakePi;
+    try {
+      const tools = new Map();
+      piExtension({ registerTool: (t) => tools.set(t.name, t) });
+
+      const result = await tools.get("audit_context").execute(
+        "call-large",
+        {
+          path: ".",
+          outDir: "security-review/audit-context",
+          findingsOut: "security-review/findings.md",
+          limit: 2,
+          concurrency: 2,
+        },
+        undefined,
+        undefined,
+        {
+          cwd: workDir,
+          model: { provider: "amazon-bedrock", id: "us.amazon.ergo-1.0" },
+          thinkingLevel: "max",
+        },
+      );
+
+      assert.equal(result.isError, false);
+      assert.equal(result.usage.input, 200);
+      const invs = (await readFile(invokedLog, "utf8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      const synth = invs.find((inv) => inv.phase === "synthesize");
+      assert.ok(synth, "synthesize child should have executed");
+      assert.ok(
+        synth.stdinBytes > 200_000,
+        `expected >200 KiB synthesis prompt over stdin, got ${synth.stdinBytes}`,
+      );
+      assert.ok(synth.argsLen < 2048, `argv must stay small, got ${synth.argsLen}`);
+    } finally {
+      if (prevCli === undefined) delete process.env.ACCRUED_PI_CLI;
+      else process.env.ACCRUED_PI_CLI = prevCli;
     }
   });
 

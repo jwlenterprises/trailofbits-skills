@@ -346,7 +346,21 @@ const isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const isNonEmptyStr = (v) => typeof v === "string" && v.trim().length > 0;
 const isStr = (v) => typeof v === "string";
 
-const PLACEHOLDER_RE = /\b(not assessed|tbd|todo|placeholder|skipped)\b/i;
+// Catch unfilled template shortcuts without false-positiving on legitimate security prose
+// that mentions words like "skipped" ("auth check is skipped when...") or "placeholder" (ACC-1306).
+const WHOLE_FIELD_PLACEHOLDER_RE =
+  /^\s*(?:not assessed|tbd|todo|n\/a|placeholder|skipped|\.\.\.)\s*\.?\s*$/i;
+const EXPLICIT_PLACEHOLDER_MARKER_RE =
+  /\bnot assessed\b|\[\s*(?:todo|tbd|placeholder|not assessed|skipped)\s*\]|<\s*(?:todo|tbd|placeholder)\s*>|\b(?:todo|tbd)\s*:/i;
+const PROSE_PLACEHOLDER_RE =
+  /\bnot assessed\b|\[\s*(?:todo|tbd|placeholder|not assessed|skipped)\s*\]|<\s*(?:todo|tbd|placeholder)\s*>|^\s*(?:tbd|todo:?|placeholder|skipped)\s*$/im;
+
+const isPlaceholderField = (value) =>
+  typeof value === "string" &&
+  (WHOLE_FIELD_PLACEHOLDER_RE.test(value) || EXPLICIT_PLACEHOLDER_MARKER_RE.test(value));
+
+const hasProsePlaceholder = (text) =>
+  typeof text === "string" && PROSE_PLACEHOLDER_RE.test(text);
 const LINE_CITE_RE = /\bL\d+\b|\blines?\s+\d+/i;
 const TRUST_VALUES = new Set(["untrusted", "semi-trusted", "trusted", "unclear"]);
 const CALLEE_KINDS = new Set([
@@ -485,7 +499,7 @@ export async function validateRecord(data, options = {}) {
       else {
         if (!isNonEmptyStr(inv.claim)) errors.push(`invariants[${i}].claim is required`);
         if (!isNonEmptyStr(inv.evidence)) errors.push(`invariants[${i}].evidence is required`);
-        else if (PLACEHOLDER_RE.test(inv.evidence) || PLACEHOLDER_RE.test(inv.claim ?? "")) {
+        else if (isPlaceholderField(inv.evidence) || isPlaceholderField(inv.claim ?? "")) {
           errors.push(`invariants[${i}] contains placeholder text ("Not assessed"/TODO)`);
         }
       }
@@ -503,7 +517,7 @@ export async function validateRecord(data, options = {}) {
           errors.push(
             `assumptions[${i}].establishedBy is required (name the enforcing function/line or write "nothing found")`,
           );
-        } else if (PLACEHOLDER_RE.test(a.establishedBy) || PLACEHOLDER_RE.test(a.claim ?? "")) {
+        } else if (isPlaceholderField(a.establishedBy) || isPlaceholderField(a.claim ?? "")) {
           errors.push(
             `assumptions[${i}] contains placeholder text ("Not assessed"/TODO) — inspect the code and name what establishes it or write "nothing found"`,
           );
@@ -554,7 +568,7 @@ export async function validateRecord(data, options = {}) {
           errors.push(
             `analysisFile "${data.analysisFile}" is too short (${Buffer.byteLength(text, "utf8")} bytes); write the full prose analysis per ANALYSIS_FORMAT.md before submitting the record`,
           );
-        } else if (PLACEHOLDER_RE.test(text) && !/nothing found/i.test(text)) {
+        } else if (hasProsePlaceholder(text) && !/nothing found/i.test(text)) {
           errors.push(
             `analysisFile "${data.analysisFile}" contains unassessed placeholder text instead of a real analysis`,
           );

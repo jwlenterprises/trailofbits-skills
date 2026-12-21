@@ -22,7 +22,7 @@ import {
 } from "./audit-context-lib.mjs";
 
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "audit-context", version: "2.0.5" };
+const SERVER_INFO = { name: "audit-context", version: "2.0.6" };
 
 const TOOLS = [
   {
